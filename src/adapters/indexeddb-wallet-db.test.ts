@@ -154,3 +154,179 @@ describe('IndexedDBWalletDB swap intents', () => {
     }
   });
 });
+
+describe('IndexedDBWalletDB token registry cache', () => {
+  afterEach(async () => {
+    await IndexedDBWalletDB.deleteDatabase(PATH);
+  });
+
+  it('stores an entry and replaces it by public token id', async () => {
+    const entry = {
+      publicTokenId: 'ab'.repeat(32),
+      kind: 'nft' as const,
+      metadata: { name: 'Collection' },
+      totalSupply: 18446744073709551615n,
+      mintedNft: { '1': { name: 'First' } },
+      fetchedAt: 1_700_000_000_000,
+    };
+    const walletDB = new IndexedDBWalletDB();
+    await walletDB.open(PATH);
+    try {
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toBeNull();
+
+      await walletDB.saveTokenRegistryEntry(entry);
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toEqual(entry);
+
+      const updated = { ...entry, mintedNft: { ...entry.mintedNft, '2': { name: 'Second' } } };
+      await walletDB.saveTokenRegistryEntry(updated);
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toEqual(updated);
+      expect(await walletDB.getTokenRegistryEntry('cd'.repeat(32))).toBeNull();
+    } finally {
+      await walletDB.close();
+    }
+  });
+
+  it('reads a record with an unreadable supply as no entry, and a save replaces it', async () => {
+    const entry = {
+      publicTokenId: 'ab'.repeat(32),
+      kind: 'token' as const,
+      metadata: { name: 'Token' },
+      totalSupply: 1000n,
+      mintedNft: {},
+      fetchedAt: 1_700_000_000_000,
+    };
+    const walletDB = new IndexedDBWalletDB();
+    await walletDB.open(PATH);
+    try {
+      await walletDB.saveTokenRegistryEntry(entry);
+      await new Promise<void>((resolve, reject) => {
+        const req = indexedDB.open(IndexedDBWalletDB.getDatabaseName(PATH));
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result;
+          const tx = db.transaction('tokenRegistry', 'readwrite');
+          tx.objectStore('tokenRegistry').put({ ...entry, totalSupply: '1.5' });
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+        };
+      });
+
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toBeNull();
+
+      await walletDB.saveTokenRegistryEntry(entry);
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toEqual(entry);
+    } finally {
+      await walletDB.close();
+    }
+  });
+
+  it('refuses a supply outside the u64 range', async () => {
+    const walletDB = new IndexedDBWalletDB();
+    await walletDB.open(PATH);
+    try {
+      await expect(
+        walletDB.saveTokenRegistryEntry({
+          publicTokenId: 'ab'.repeat(32),
+          kind: 'token',
+          metadata: {},
+          totalSupply: -1n,
+          mintedNft: {},
+          fetchedAt: 0,
+        })
+      ).rejects.toThrow(RangeError);
+      expect(await walletDB.getTokenRegistryEntry('ab'.repeat(32))).toBeNull();
+    } finally {
+      await walletDB.close();
+    }
+  });
+
+  it('adds the store to a version-8 database and keeps its records', async () => {
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open(IndexedDBWalletDB.getDatabaseName(PATH), 8);
+      req.onerror = () => reject(req.error);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        const outputs = db.createObjectStore('walletOutputs', { keyPath: 'outputHash' });
+        outputs.createIndex('blockHeight', 'blockHeight', { unique: false });
+        outputs.createIndex('isSpent', 'isSpent', { unique: false });
+        outputs.createIndex('spentBlockHeight', 'spentBlockHeight', { unique: false });
+        // A version-8 record: the amount is a decimal string.
+        outputs.put({
+          ...oldRecord('07'.repeat(32), 'abcd', 0),
+          amount: '18446744073709551615',
+          isStakedCommitment: 0,
+        });
+        db.createObjectStore('createdCollections', { keyPath: 'collectionTokenId' }).put({
+          collectionTokenId: 'cc'.repeat(32),
+          kind: 'token',
+          tokenPublicKey: 'dd',
+          metadata: { name: 'Mine' },
+          totalSupply: '1000',
+          txId: 'ee'.repeat(32),
+          createdAt: 1,
+        });
+      };
+      req.onsuccess = () => {
+        req.result.close();
+        resolve();
+      };
+    });
+
+    const walletDB = new IndexedDBWalletDB();
+    await walletDB.open(PATH);
+    try {
+      expect(await walletDB.getOutputData('07'.repeat(32))).toBe('abcd');
+      const collections = await walletDB.getCreatedCollections();
+      expect(collections.map(c => [c.collectionTokenId, c.totalSupply])).toEqual([
+        ['cc'.repeat(32), 1000n],
+      ]);
+
+      const entry = {
+        publicTokenId: 'ab'.repeat(32),
+        kind: 'token' as const,
+        metadata: { name: 'Token' },
+        totalSupply: 1000n,
+        mintedNft: {},
+        fetchedAt: 1_700_000_000_000,
+      };
+      await walletDB.saveTokenRegistryEntry(entry);
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toEqual(entry);
+    } finally {
+      await walletDB.close();
+    }
+  });
+
+  it('adds the store to a database from 0.4.0 (version 5)', async () => {
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open(IndexedDBWalletDB.getDatabaseName(PATH), 5);
+      req.onerror = () => reject(req.error);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('walletOutputs', { keyPath: 'outputHash' });
+      };
+      req.onsuccess = () => {
+        req.result.close();
+        resolve();
+      };
+    });
+
+    const walletDB = new IndexedDBWalletDB();
+    await walletDB.open(PATH);
+    try {
+      const entry = {
+        publicTokenId: 'ab'.repeat(32),
+        kind: 'token' as const,
+        metadata: { name: 'Token' },
+        totalSupply: 1000n,
+        mintedNft: {},
+        fetchedAt: 1_700_000_000_000,
+      };
+      await walletDB.saveTokenRegistryEntry(entry);
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toEqual(entry);
+    } finally {
+      await walletDB.close();
+    }
+  });
+});
