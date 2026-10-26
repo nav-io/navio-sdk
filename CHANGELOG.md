@@ -29,7 +29,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   Every failed lookup was remembered for five minutes, including a timeout or
   a dropped connection, so a collection whose first lookup failed for such a
   reason showed no name for that long. Only a lookup the server refused
-  (unknown token, or no `get_token` bridge) is remembered now.
+  (unknown token, or no `get_token` bridge) or answered with a record that
+  can't be read, such as a maximum supply outside 0 to 2^64 - 1, is
+  remembered now.
 
 ## [0.5.0] - 2026-12-21
 
