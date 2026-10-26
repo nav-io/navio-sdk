@@ -69,6 +69,9 @@ const FOREIGN_WALLET_DATA_STORES = [
   'walletOutputs', 'createdCollections', 'standingOrders', 'swapIntents',
   // Another seed's blinding scalars are not ours and can never verify.
   'outputBlindingKeys',
+  // Public token data, but which collections are cached says which ones the
+  // previous wallet held.
+  'tokenRegistry',
   // Sync progress
   'syncState', 'txKeys', 'blockHashes',
 ];

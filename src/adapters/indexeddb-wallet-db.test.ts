@@ -186,6 +186,37 @@ describe('IndexedDBWalletDB token registry cache', () => {
     }
   });
 
+  it('keeps entries for the same wallet and drops them for another', async () => {
+    const entry = {
+      publicTokenId: 'ab'.repeat(32),
+      kind: 'token' as const,
+      metadata: { name: 'Token' },
+      totalSupply: 1000n,
+      mintedNft: {},
+      fetchedAt: 1_700_000_000_000,
+    };
+    const walletDB = new IndexedDBWalletDB();
+    await walletDB.open(PATH);
+    try {
+      const mnemonic = (await walletDB.createWallet()).getMnemonic();
+      await walletDB.storeWalletOutput({
+        ...oldRecord('07'.repeat(32), '', 1_000),
+        amount: 1_000n,
+        isSpent: false,
+        txType: 'received',
+      });
+      await walletDB.saveTokenRegistryEntry(entry);
+
+      await walletDB.restoreWalletFromMnemonic(mnemonic);
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toEqual(entry);
+
+      await walletDB.createWallet();
+      expect(await walletDB.getTokenRegistryEntry(entry.publicTokenId)).toBeNull();
+    } finally {
+      await walletDB.close();
+    }
+  });
+
   it('reads a record with an unreadable supply as no entry, and a save replaces it', async () => {
     const entry = {
       publicTokenId: 'ab'.repeat(32),
