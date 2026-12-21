@@ -14,7 +14,13 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { KeyManager } from '../key-manager';
-import type { HDChain, SubAddressIdentifier } from '../key-manager.types';
+import type {
+  HDChain,
+  SubAddressIdentifier,
+  MnemonicOptions,
+  RestoreMnemonicOptions,
+} from '../key-manager.types';
+import { keyManagerForMnemonicRestore, type StoredWalletIdentity } from '../mnemonic-restore';
 import * as blsctModule from '@nav-io/navio-blsct';
 import { isStakedCommitmentOutputHex } from '../staking';
 import type {
@@ -244,8 +250,16 @@ export class IndexedDBWalletDB implements IWalletDB {
 
     const seedRec = await this.get<any>('config', 'mnemonic');
     if (seedRec) {
-      if (seedRec.mnemonic) {
-        km.setHDSeedFromMnemonic(seedRec.mnemonic);
+      if (seedRec.encryptedSeed) {
+        // Decrypted on unlock()
+        km.loadEncryptedSeed(seedRec.encryptedSeed);
+        walletFound = true;
+      } else if (seedRec.mnemonic) {
+        // No derivation: written by navio-sdk 0.4.0 or earlier
+        km.setHDSeedFromMnemonic(seedRec.mnemonic, {
+          derivation: seedRec.derivation ?? 'legacy',
+          passphrase: seedRec.passphrase,
+        });
         walletFound = true;
       } else if (seedRec.seedHex) {
         km.loadMasterSeed(seedRec.seedHex);
@@ -328,9 +342,12 @@ export class IndexedDBWalletDB implements IWalletDB {
     return km;
   }
 
-  async createWallet(creationHeight?: number): Promise<KeyManager> {
+  async createWallet(
+    creationHeight?: number,
+    options: Pick<MnemonicOptions, 'passphrase'> = {}
+  ): Promise<KeyManager> {
     const km = new KeyManager();
-    km.generateNewMnemonic();
+    km.generateNewMnemonic(256, { passphrase: options.passphrase });
     km.newSubAddressPool(0);
     km.newSubAddressPool(-1);
     km.newSubAddressPool(-2);
@@ -393,9 +410,35 @@ export class IndexedDBWalletDB implements IWalletDB {
     return km;
   }
 
-  async restoreWalletFromMnemonic(mnemonic: string, creationHeight?: number): Promise<KeyManager> {
-    const km = new KeyManager();
-    km.setHDSeedFromMnemonic(mnemonic);
+  /**
+   * Restore a wallet from a mnemonic phrase. A wallet already stored keeps
+   * its derivation and data; see {@link RestoreMnemonicOptions}. When the
+   * phrase restores a stored encrypted wallet, that wallet is returned as
+   * stored: still encrypted, and locked until `unlock()` with its password.
+   * @throws When the database holds a wallet this phrase does not restore and
+   *   that may be this phrase's with another derivation or passphrase,
+   *   unless `options.replaceExisting` is set
+   */
+  async restoreWalletFromMnemonic(
+    mnemonic: string,
+    creationHeight?: number,
+    options: RestoreMnemonicOptions = {}
+  ): Promise<KeyManager> {
+    const { keyManager: km, matchesStored } = keyManagerForMnemonicRestore(
+      mnemonic,
+      options,
+      await this.storedWalletIdentity(),
+      k => this.serializePublicKey(k.getPublicSpendingKey())
+    );
+    if (matchesStored) {
+      // The phrase restores the stored wallet. An encrypted one is kept as
+      // stored (locked, seed encrypted): saving the plaintext KeyManager
+      // would drop its encryption.
+      const storedWallet = await this.loadWallet();
+      if (storedWallet.isEncrypted()) {
+        return storedWallet;
+      }
+    }
     km.newSubAddressPool(0);
     km.newSubAddressPool(-1);
     km.newSubAddressPool(-2);
@@ -443,11 +486,29 @@ export class IndexedDBWalletDB implements IWalletDB {
       });
     }
 
-    // Mnemonic
-    try {
-      const mnemonic = km.getMnemonic();
-      tx.objectStore('config').put({ key: 'mnemonic', mnemonic });
-    } catch { /* not available */ }
+    // Seed: encrypted for an encrypted wallet, otherwise the mnemonic with
+    // its derivation and passphrase.
+    // put() replaces the whole record, so no plaintext field survives.
+    const seed = km.getSeedForStorage();
+    if (seed) {
+      tx.objectStore('config').put({ key: 'mnemonic', ...seed });
+    } else {
+      tx.objectStore('config').delete('mnemonic');
+    }
+
+    // Encryption metadata, in the same transaction as the seed it unlocks
+    const encryptionParams = km.getEncryptionParams();
+    if (encryptionParams) {
+      tx.objectStore('config').put({
+        key: 'encryptionMetadata',
+        isEncrypted: true,
+        salt: encryptionParams.salt,
+        verificationHash: encryptionParams.verificationHash,
+        version: 1,
+      });
+    } else {
+      tx.objectStore('config').delete('encryptionMetadata');
+    }
 
     // View key
     try {
@@ -475,13 +536,6 @@ export class IndexedDBWalletDB implements IWalletDB {
     }
 
     await idbTx(tx);
-
-    if (km.isEncrypted()) {
-      const params = km.getEncryptionParams();
-      if (params) {
-        await this.saveEncryptionMetadata(params.salt, params.verificationHash);
-      }
-    }
   }
 
   async saveSubAddresses(entries: SubAddressEntry[]): Promise<void> {
@@ -516,6 +570,26 @@ export class IndexedDBWalletDB implements IWalletDB {
     tx.objectStore('outputBlindingKeys').clear();
     await idbTx(tx);
     await this.clearSyncData();
+  }
+
+  /**
+   * The stored wallet's spending key and plaintext mnemonic, for matching a
+   * mnemonic restore against it.
+   */
+  private async storedWalletIdentity(): Promise<StoredWalletIdentity> {
+    const spendRec = await this.get<any>('config', 'spendKey');
+    const seedRec = await this.get<any>('config', 'mnemonic');
+    return {
+      spendPublicKey: spendRec?.publicKey ? String(spendRec.publicKey) : null,
+      mnemonic: seedRec?.mnemonic
+        ? {
+            mnemonic: String(seedRec.mnemonic),
+            // No derivation: written by navio-sdk 0.4.0 or earlier
+            derivation: seedRec.derivation ?? 'legacy',
+            passphrase: seedRec.passphrase || undefined,
+          }
+        : null,
+    };
   }
 
   private async holdsDifferentWallet(incoming: KeyManager): Promise<boolean> {

@@ -29,7 +29,14 @@
  */
 
 import { KeyManager } from './key-manager';
-import type { HDChain, SubAddressIdentifier } from './key-manager.types';
+import type {
+  HDChain,
+  SubAddressIdentifier,
+  MnemonicDerivation,
+  MnemonicOptions,
+  RestoreMnemonicOptions,
+} from './key-manager.types';
+import { keyManagerForMnemonicRestore, type StoredWalletIdentity } from './mnemonic-restore';
 import * as blsctModule from '@nav-io/navio-blsct';
 import type { IDatabaseAdapter, DatabaseAdapterOptions } from './database-adapter';
 import { createDatabaseAdapter } from './database-adapter';
@@ -117,6 +124,15 @@ export class WalletDB {
 
     // Open the database
     await this.adapter.open(path, data);
+
+    // Zero deleted content from now on. Content freed before this (a
+    // plaintext seed saved by an earlier version) is removed by the VACUUM
+    // saveWallet() runs when it replaces that seed with the encrypted one.
+    try {
+      await this.adapter.run('PRAGMA secure_delete = ON');
+    } catch {
+      // Not supported by this backend – ignore
+    }
 
     // Create schema
     await this.createSchema();
@@ -209,13 +225,18 @@ export class WalletDB {
     `);
 
     // Master seed table (stores the mnemonic for recovery)
-    // Note: This should be encrypted when wallet encryption is enabled
-    // We store the mnemonic directly because Scalar.deserialize/serialize may not roundtrip correctly
+    // We store the mnemonic directly because Scalar.deserialize/serialize may not roundtrip correctly.
+    // An encrypted wallet stores only encrypted_seed (KeyManager.getEncryptedSeed).
+    // mnemonic_derivation is NULL for rows written before derivations were
+    // versioned, which load as 'legacy'.
     await this.adapter.run(`
       CREATE TABLE IF NOT EXISTS master_seed (
         id INTEGER PRIMARY KEY,
         seed_hex TEXT,
-        mnemonic TEXT
+        mnemonic TEXT,
+        encrypted_seed TEXT,
+        mnemonic_derivation TEXT,
+        mnemonic_passphrase TEXT
       )
     `);
 
@@ -389,6 +410,22 @@ export class WalletDB {
       )
     `);
 
+    try {
+      await this.adapter.run(`ALTER TABLE master_seed ADD COLUMN encrypted_seed TEXT`);
+    } catch {
+      // Column already exists – ignore
+    }
+    try {
+      await this.adapter.run(`ALTER TABLE master_seed ADD COLUMN mnemonic_derivation TEXT`);
+    } catch {
+      // Column already exists – ignore
+    }
+    try {
+      await this.adapter.run(`ALTER TABLE master_seed ADD COLUMN mnemonic_passphrase TEXT`);
+    } catch {
+      // Column already exists – ignore
+    }
+
     // Migrate existing databases: add tx_type and timestamp columns if missing
     try {
       await this.adapter.run(`ALTER TABLE wallet_outputs ADD COLUMN tx_type TEXT NOT NULL DEFAULT 'received'`);
@@ -499,14 +536,25 @@ export class WalletDB {
     // Load mnemonic for recovery
     // First try to load mnemonic (new format), then fall back to seed_hex (old format)
     const masterSeedResult = await this.adapter.exec(
-      'SELECT mnemonic, seed_hex FROM master_seed WHERE id = 0'
+      'SELECT mnemonic, seed_hex, encrypted_seed, mnemonic_derivation, mnemonic_passphrase FROM master_seed WHERE id = 0'
     );
     if (masterSeedResult.length > 0 && masterSeedResult[0].values.length > 0) {
       const mnemonic = masterSeedResult[0].values[0][0] as string | null;
       const seedHex = masterSeedResult[0].values[0][1] as string | null;
-      
-      if (mnemonic) {
-        keyManager.setHDSeedFromMnemonic(mnemonic);
+      const encryptedSeed = masterSeedResult[0].values[0][2] as string | null;
+      const derivation = masterSeedResult[0].values[0][3] as MnemonicDerivation | null;
+      const passphrase = masterSeedResult[0].values[0][4] as string | null;
+
+      if (encryptedSeed) {
+        // Decrypted on unlock()
+        keyManager.loadEncryptedSeed(encryptedSeed);
+        walletFound = true;
+      } else if (mnemonic) {
+        // No derivation: written by navio-sdk 0.4.0 or earlier
+        keyManager.setHDSeedFromMnemonic(mnemonic, {
+          derivation: derivation ?? 'legacy',
+          passphrase: passphrase ?? undefined,
+        });
         walletFound = true;
       } else if (seedHex) {
         // Legacy: load from seed hex (may not roundtrip correctly)
@@ -612,16 +660,27 @@ export class WalletDB {
       }
     }
 
+    // An encrypted wallet loads locked
+    const encryptionMetadata = await this.getEncryptionMetadata();
+    if (encryptionMetadata) {
+      keyManager.setEncryptionParams(encryptionMetadata.salt, encryptionMetadata.verificationHash);
+    }
+
     this.keyManager = keyManager;
     return keyManager;
   }
 
   /**
-   * Create a new wallet
+   * Create a new wallet from a fresh 24-word mnemonic, with navio-core's
+   * derivation
    * @param creationHeight - Optional block height when wallet was created (for sync optimization)
+   * @param options - Optional BIP39 passphrase (ASCII)
    * @returns The new KeyManager instance
    */
-  async createWallet(creationHeight?: number): Promise<KeyManager> {
+  async createWallet(
+    creationHeight?: number,
+    options: Pick<MnemonicOptions, 'passphrase'> = {}
+  ): Promise<KeyManager> {
     if (!this.opened || !this.adapter) {
       throw new Error('Database not open. Call open() first.');
     }
@@ -630,7 +689,7 @@ export class WalletDB {
 
     // Generate new mnemonic and set as HD seed
     // This ensures we have a mnemonic to store for recovery
-    keyManager.generateNewMnemonic();
+    keyManager.generateNewMnemonic(256, { passphrase: options.passphrase });
 
     // Initialize sub-address pools
     keyManager.newSubAddressPool(0);
@@ -722,19 +781,47 @@ export class WalletDB {
 
   /**
    * Restore wallet from mnemonic phrase
-   * @param mnemonic - The BIP39 mnemonic phrase (12-24 words)
+   * @param mnemonic - The BIP39 mnemonic phrase: 24 words (or 26 with the
+   *   Navio birthday words); 12-24 words with `derivation: 'legacy'`
    * @param creationHeight - Optional block height to start scanning from (for faster restore)
-   * @returns The restored KeyManager instance
+   * @param options - Derivation (default `'core'`, as navio-core and
+   *   navio-electrum; `'legacy'` for a wallet created by navio-sdk 0.4.0 or
+   *   earlier), BIP39 passphrase, and whether to replace a stored wallet the
+   *   phrase does not restore. A wallet already stored keeps its derivation
+   *   and data; see {@link RestoreMnemonicOptions}.
+   * @returns The restored KeyManager instance. When the phrase restores a
+   *   stored encrypted wallet, that wallet as stored: still encrypted, and
+   *   locked until `unlock()` with its password.
+   * @throws When the database holds a wallet this phrase does not restore and
+   *   that may be this phrase's with another derivation or passphrase,
+   *   unless `options.replaceExisting` is set
    */
-  async restoreWalletFromMnemonic(mnemonic: string, creationHeight?: number): Promise<KeyManager> {
+  async restoreWalletFromMnemonic(
+    mnemonic: string,
+    creationHeight?: number,
+    options: RestoreMnemonicOptions = {}
+  ): Promise<KeyManager> {
     if (!this.opened || !this.adapter) {
       throw new Error('Database not open. Call open() first.');
     }
 
-    const keyManager = new KeyManager();
-
-    // Set seed from mnemonic
-    keyManager.setHDSeedFromMnemonic(mnemonic);
+    // Set seed from mnemonic, with the stored wallet's derivation when this
+    // phrase restores it
+    const { keyManager, matchesStored } = keyManagerForMnemonicRestore(
+      mnemonic,
+      options,
+      await this.storedWalletIdentity(),
+      km => this.serializePublicKey(km.getPublicSpendingKey())
+    );
+    if (matchesStored) {
+      // The phrase restores the stored wallet. An encrypted one is kept as
+      // stored (locked, seed encrypted): saving the plaintext KeyManager
+      // would drop its encryption.
+      const storedWallet = await this.loadWallet();
+      if (storedWallet.isEncrypted()) {
+        return storedWallet;
+      }
+    }
 
     // Initialize sub-address pools
     keyManager.newSubAddressPool(0);
@@ -931,6 +1018,12 @@ export class WalletDB {
       throw new Error('No KeyManager instance to save');
     }
 
+    // A save that replaces a plaintext seed (stored by an earlier version)
+    // with the encrypted one vacuums afterwards, see below.
+    const seed = km.getSeedForStorage();
+    const replacesPlaintextSeed =
+      seed !== null && 'encryptedSeed' in seed && (await this.hasPlaintextSeed());
+
     // Start transaction
     await this.adapter.run('BEGIN TRANSACTION');
 
@@ -950,6 +1043,7 @@ export class WalletDB {
       await this.adapter.run('DELETE FROM sub_address_pool');
       await this.adapter.run('DELETE FROM sub_address_counter');
       await this.adapter.run('DELETE FROM key_metadata');
+      await this.adapter.run('DELETE FROM encryption_metadata');
 
       // Save HD chain
       const hdChain = km.getHDChain();
@@ -969,17 +1063,32 @@ export class WalletDB {
         await stmt.free();
       }
 
-      // Save mnemonic for recovery when reopening wallet
-      // We store the mnemonic directly because Scalar.deserialize/serialize may not roundtrip correctly
-      try {
-        const mnemonic = km.getMnemonic();
+      // Save the seed for recovery when reopening wallet: encrypted for an
+      // encrypted wallet, otherwise the mnemonic (stored directly because
+      // Scalar.deserialize/serialize may not roundtrip correctly).
+      // None for a view-only wallet.
+      if (seed) {
         const seedStmt = await this.adapter.prepare(
-          'INSERT INTO master_seed (id, mnemonic) VALUES (0, ?)'
+          `INSERT INTO master_seed (id, mnemonic, seed_hex, encrypted_seed, mnemonic_derivation, mnemonic_passphrase)
+           VALUES (0, ?, ?, ?, ?, ?)`
         );
-        await seedStmt.run([mnemonic]);
+        await seedStmt.run([
+          'mnemonic' in seed ? seed.mnemonic : null,
+          'seedHex' in seed ? seed.seedHex : null,
+          'encryptedSeed' in seed ? seed.encryptedSeed : null,
+          'mnemonic' in seed ? seed.derivation : null,
+          'mnemonic' in seed ? seed.passphrase ?? null : null,
+        ]);
         await seedStmt.free();
-      } catch {
-        // Mnemonic not available (e.g., view-only wallet)
+      }
+
+      const encryptionParams = km.getEncryptionParams();
+      if (encryptionParams) {
+        await this.adapter.run(
+          `INSERT INTO encryption_metadata (id, is_encrypted, salt, verification_hash, encryption_version)
+           VALUES (0, 1, ?, ?, 1)`,
+          [encryptionParams.salt, encryptionParams.verificationHash]
+        );
       }
 
       // Save view key
@@ -1012,12 +1121,41 @@ export class WalletDB {
 
       // Commit transaction
       await this.adapter.run('COMMIT');
-
-      // Persist to disk
-      await this.persistToDisk();
     } catch (error) {
       await this.adapter.run('ROLLBACK');
       throw error;
+    }
+
+    if (replacesPlaintextSeed) {
+      await this.vacuum();
+    }
+
+    // Persist to disk
+    await this.persistToDisk();
+  }
+
+  /**
+   * Whether the stored seed is a plaintext mnemonic or seed hex.
+   */
+  private async hasPlaintextSeed(): Promise<boolean> {
+    const result = await this.adapter!.exec(
+      'SELECT 1 FROM master_seed WHERE mnemonic IS NOT NULL OR seed_hex IS NOT NULL LIMIT 1'
+    );
+    return result.length > 0 && result[0].values.length > 0;
+  }
+
+  /**
+   * Rewrite the database file without free pages, and empty the WAL, so a
+   * plaintext seed an earlier version stored (before `secure_delete` was on)
+   * does not stay readable in the file. Best effort: a failure leaves the
+   * saved wallet intact and is only logged.
+   */
+  private async vacuum(): Promise<void> {
+    try {
+      await this.adapter!.run('VACUUM');
+      await this.adapter!.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch (err) {
+      console.warn('[WalletDB] VACUUM after encrypting the seed failed:', err);
     }
   }
 
@@ -1068,6 +1206,31 @@ export class WalletDB {
     // Another seed's blinding scalars are not ours and can never verify.
     await this.adapter.run('DELETE FROM output_blinding_keys');
     await this.clearSyncData();
+  }
+
+  /**
+   * The stored wallet's spending key and plaintext mnemonic, for matching a
+   * mnemonic restore against it.
+   */
+  private async storedWalletIdentity(): Promise<StoredWalletIdentity> {
+    const spend = await this.adapter!.exec('SELECT public_key FROM spend_key LIMIT 1');
+    const seed = await this.adapter!.exec(
+      'SELECT mnemonic, mnemonic_derivation, mnemonic_passphrase FROM master_seed WHERE id = 0'
+    );
+    const seedRow = seed.length > 0 && seed[0].values.length > 0 ? seed[0].values[0] : null;
+    return {
+      spendPublicKey:
+        spend.length > 0 && spend[0].values.length > 0 ? String(spend[0].values[0][0]) : null,
+      mnemonic:
+        seedRow && seedRow[0]
+          ? {
+              mnemonic: String(seedRow[0]),
+              // No derivation: written by navio-sdk 0.4.0 or earlier
+              derivation: (seedRow[1] as MnemonicDerivation | null) ?? 'legacy',
+              passphrase: (seedRow[2] as string | null) ?? undefined,
+            }
+          : null,
+    };
   }
 
   private async holdsDifferentWallet(incoming: KeyManager): Promise<boolean> {
