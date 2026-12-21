@@ -3,7 +3,76 @@
 All notable changes to navio-sdk are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-21
+
+**Upgrading from 0.4.0:** a mnemonic now restores the same wallet as in
+navio-core and navio-electrum. To restore a phrase created by navio-sdk 0.4.0
+or earlier into an empty database, pass `mnemonicDerivation: 'legacy'` (client)
+or `derivation: 'legacy'` (`KeyManager`, `WalletDB`); without it the restore
+opens a different, empty wallet. Wallets already stored keep working unchanged.
+navio-core cannot open such a phrase as a mnemonic, but it can open the wallet
+from its master seed: `createwallet` with `blsct=true` and `seed` set to
+`KeyManager.getMasterSeedHex()`.
+
+### Breaking
+
+- `KeyManager.getMnemonic()`, `getMasterSeedHex()` and `getMasterSeedKey()`
+  throw `Wallet is locked` while an encrypted wallet is locked, as do
+  `getSpendingKey()` and `getMasterTokenKey()` when they would re-derive from
+  the seed. A wallet loaded from storage starts locked, so unlock it before
+  showing a backup phrase or signing.
+- `unlock()` and `changePassword()` throw when `lock()` runs before they
+  complete (see Security).
+- `setHDSeed()`, `setHDSeedFromMnemonic()` and `generateNewMnemonic()` throw
+  on an encrypted wallet.
+- A mnemonic now derives a different wallet than in 0.4.0 unless
+  `derivation: 'legacy'` is passed. Stored wallets are unaffected, also when
+  restored over: `restoreWalletFromMnemonic()` and `restoreFromMnemonic` keep
+  a stored wallet the phrase restores with either derivation. An encrypted
+  stored wallet is returned as stored, encrypted and locked, where a restore
+  used to save it again without its password. Restoring a
+  0.4.0 phrase into an empty database, or with `setHDSeedFromMnemonic()` and
+  `mnemonicToScalar()`, needs `'legacy'`.
+- `restoreWalletFromMnemonic()` (both backends) and `restoreFromMnemonic`
+  throw instead of replacing a stored wallet the phrase does not restore,
+  unless the stored plaintext phrase is a different one or
+  `replaceExisting: true` (`replaceExistingWallet`) is passed. An encrypted
+  stored wallet cannot be compared with the phrase, so replacing it with
+  another wallet now takes the option.
+- **Amounts are `bigint` throughout the storage API.**
+  `StoreOutputParams.amount` and `CreatedCollectionRecord.totalSupply` were
+  `number`, so amounts above 2^53 lost precision, and SQLite's `SUM` could
+  overflow. They are `bigint` now, like `WalletOutput.amount` and the
+  balances, and passing a `number` throws a `TypeError`. Both backends store
+  amounts as decimal strings and sum them exactly. Existing databases are
+  converted when opened: SQLite rebuilds `wallet_outputs` and
+  `created_collections` with `TEXT` amount columns (one transaction per
+  table); IndexedDB upgrades to version 8. Amounts that had already
+  overflowed keep what was left of them. Custom `IWalletDB` implementations
+  and callers of `storeWalletOutput()` / `saveCreatedCollection()` must pass
+  `bigint`.
+- Blinding-key API: `deriveBlindingKey()`, `deriveBlindingScalarHex()` and
+  `buildBlindingMaterial()` take a required `generation`;
+  `BLINDING_MATERIAL_SIZE` is 95; `new BlindingKeyAllocator()` throws without
+  a reserved generation when it would derive keys. The old layout is available
+  for recovery as `deriveLegacyBlindingKey()` / `deriveLegacyBlindingScalarHex()`
+  / `buildLegacyBlindingMaterial()`. `searchBlindingKey()` and
+  `recoverBlindingKey()` report the matching `generation` (`null` for the old
+  layout). New export `MAX_GENERATION_SEARCH` (32).
+- `IWalletDB` gains `reserveBlindingGeneration()`, `getBlindingGeneration()`,
+  `getUnsealedOutputBlindingKeys()` and `replaceOutputBlindingKey()`, which
+  other implementations of the interface must add; `saveOutputBlindingKey` / `getOutputBlindingKey` now carry an
+  opaque record (see `sealOutputBlindingKey` / `openOutputBlindingKey`).
+- `IWalletDB` gains `saveSwapIntent` / `getSwapIntents` / `deleteSwapIntent`;
+  custom implementations must add them. New `listLocalSwapIntents()` lists
+  the wallet's own intents; `listSwapIntents()` still lists the daemon's.
+- `replyQuote` throws unless the request is within a swap intent set with
+  this wallet's `setSwapIntent` (or within `bounds`). Intents set before this
+  version, or directly on the daemon, are not stored locally: set them again,
+  or pass `bounds`. `setSwapIntent` now needs an initialized client.
+- `clearSwapIntent` also takes a stored intent's `localId` (from
+  `listLocalSwapIntents`) and then drops exactly that intent. With a daemon
+  id it now drops only the newest stored intent under that id, not every one.
 
 ### Security
 
@@ -40,78 +109,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   `setHDSeedFromMnemonic()` and `generateNewMnemonic()` on an encrypted
   wallet replaced the seed but kept the old encrypted copy, which the next
   save stored and the next `unlock()` refused. They now throw.
-
-### Breaking
-
-- `KeyManager.getMnemonic()`, `getMasterSeedHex()` and `getMasterSeedKey()`
-  throw `Wallet is locked` while an encrypted wallet is locked, as do
-  `getSpendingKey()` and `getMasterTokenKey()` when they would re-derive from
-  the seed. A wallet loaded from storage starts locked, so unlock it before
-  showing a backup phrase or signing.
-- `unlock()` and `changePassword()` throw when `lock()` runs before they
-  complete (see Security).
-- `setHDSeed()`, `setHDSeedFromMnemonic()` and `generateNewMnemonic()` throw
-  on an encrypted wallet.
-- A mnemonic now derives a different wallet than in 0.4.0 unless
-  `derivation: 'legacy'` is passed. Stored wallets are unaffected, also when
-  restored over: `restoreWalletFromMnemonic()` and `restoreFromMnemonic` keep
-  a stored wallet the phrase restores with either derivation. An encrypted
-  stored wallet is returned as stored, encrypted and locked, where a restore
-  used to save it again without its password. Restoring a
-  0.4.0 phrase into an empty database, or with `setHDSeedFromMnemonic()` and
-  `mnemonicToScalar()`, needs `'legacy'`.
-- `restoreWalletFromMnemonic()` (both backends) and `restoreFromMnemonic`
-  throw instead of replacing a stored wallet the phrase does not restore,
-  unless the stored plaintext phrase is a different one or
-  `replaceExisting: true` (`replaceExistingWallet`) is passed. An encrypted
-  stored wallet cannot be compared with the phrase, so replacing it with
-  another wallet now takes the option.
-
-### Fixed
-
-- **Mnemonics derive the same wallet as navio-core and navio-electrum.**
-  navio-sdk read the mnemonic entropy directly as the master key, while
-  navio-core (`KeyMan::SetupMnemonicFromEntropy`) and navio-electrum derive it
-  with EIP-2333 `derive_master_SK`, so the same phrase restored a different
-  wallet in each. New wallets and restores now use navio-core's derivation
-  (`derivation: 'core'`, the default), checked against keys from navio-core
-  and navio-electrum. Wallets created by 0.4.0 or earlier keep their keys:
-  storage without a recorded derivation loads as `'legacy'`, and restoring
-  such a phrase takes `derivation: 'legacy'`.
-- Setting a password failed to round-trip private keys whose hex starts with
-  a zero nibble: `Scalar.serialize()` drops leading zeros, and the odd-length
-  hex was mis-encoded before encryption, so the key decrypted to a different
-  value. Keys are now encrypted as 32 bytes. The cache id of an output's
-  spending key (`getSpendingKeyForOutputWithCacheBySubAddress`) used the same
-  short encoding and now uses 32 bytes too.
-- `unlock()` checks each decrypted private key against its public key. A key
-  that 0.4.0 encrypted without its last hex digit (the zero-nibble bug
-  above) is recovered and re-encrypted as 32 bytes; any other mismatching
-  key is left out with a warning instead of being loaded wrong.
-- `lock()` also forgets the mnemonic derivation, so `getMnemonicDerivation()`
-  returns null for any locked wallet, as documented.
-- `recoverBlindingKey()` reported a wallet locked while it ran as having no
-  HD seed ("view-key-only wallets cannot recover blinding keys"). It now
-  says the wallet is locked.
-
-### Added
-
-- `MnemonicDerivation` (`'core' | 'legacy'`) and `MnemonicOptions`
-  (`{ derivation?, passphrase? }`), taken by
-  `KeyManager.setHDSeedFromMnemonic()`, `mnemonicToScalar()`,
-  `generateNewMnemonic()` and `restoreWalletFromMnemonic()` on both storage
-  backends; `createWallet()` takes `{ passphrase? }`. `NavioClient` takes
-  `mnemonicDerivation` and `mnemonicPassphrase`.
-- Optional BIP39 passphrase (`'core'` only), as navio-core's
-  `mnemonic_passphrase`: used as raw UTF-8 without NFKD, and ASCII-only for a
-  new wallet.
-- `KeyManager.getMnemonicDerivation()`.
-- `RestoreMnemonicOptions` (`MnemonicOptions` plus `replaceExisting`), taken
-  by `restoreWalletFromMnemonic()`; `NavioClient` takes
-  `replaceExistingWallet`.
-- SQLite `master_seed` gains `mnemonic_derivation` and `mnemonic_passphrase`
-  columns; the IndexedDB `mnemonic` record gains `derivation` and
-  `passphrase`. The encrypted seed carries both too.
 - **Rebuilding a transaction no longer reuses its blinding keys.** The
   deterministic blinding scalar was a pure function of (seed, anchor input,
   ordinal), so a second build over the same inputs — a resend after a failed
@@ -151,67 +148,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   `IWalletDB.getUnsealedOutputBlindingKeys()` and
   `replaceOutputBlindingKey()` (compare-and-set, keeps the row's creation
   time).
-
-### Added
-
-- **Unconfirmed spends are released when the transaction is gone.** A
-  broadcast transaction that never confirmed left its inputs spent forever
-  and its unconfirmed change in the balance. Spends are now timestamped
-  (SQLite `spent_at` column, IndexedDB `spentAt` field), and `sync()`, once
-  at the tip, asks the backend about transactions unconfirmed for longer than
-  `pendingSpendTimeoutMs` (default 30 minutes, 0 disables), provided the
-  wallet is still at the tip when the sync ends. If the backend definitively
-  no longer has one, its inputs are marked unspent and its unconfirmed outputs
-  deleted; if the backend cannot answer, nothing changes. On the P2P backend
-  the answer is never definitive, so nothing is released automatically there.
-  `TransactionKeysSync.checkPendingSpends()` runs the check on its own.
-- `NavioClient.getPendingSpends()` and `releasePendingSpend(txId)`, the
-  manual override, which does not ask the backend.
-- `IWalletDB.getPendingSpends()` and `releasePendingSpend(spentTxHash)`.
-- `SyncProvider.hasTransaction(txHash)` (optional), implemented by the
-  Electrum provider (`blockchain.transaction.get`, `ElectrumClient.hasTransaction`)
-  and the P2P provider (getdata): `true` found, `false` definitively not
-  found, `null` unknown. The P2P provider returns `null` instead of `false`:
-  a node's `notfound` also covers a transaction it holds but withholds under
-  its relay rules (stem phase, or not yet in an inventory pass to this
-  connection), which includes this wallet's own just-sent transactions. `isTransactionNotFoundError()` tells the Electrum "not found" error
-  apart from others.
-
-### Fixed
-
-- **Spends are serialized.** Two overlapping sends (`sendTransaction`,
-  `sendToMany`, token/NFT sends, collection creation, mints, `delegateStake`,
-  `unstake`) could select the same outputs before either marked them spent,
-  and the second was rejected as a double spend. Each now selects, signs,
-  broadcasts and marks its inputs spent under a per-client lock. Swap halves
-  take the same lock: `acceptQuote` through marking its inputs spent,
-  `broadcastOrder` through recording the order (which reserves its inputs),
-  and `replyQuote` for coin selection.
-- A `subtractFeeFromAmount` NAV send larger than the selected inputs built a
-  transaction with more output than input; it now fails with
-  `Insufficient funds`.
-- A manual `selectedUtxos` list naming an output twice is refused on every
-  spend path (swap halves included), as `unstake` already refused repeated
-  `stakedOutputs`.
-- The change of the wallet's own broadcasts was recorded as `received`
-  instead of `sent`, both in the mempool and once the transaction confirmed,
-  because the inputs were already marked spent when the transaction was
-  scanned. An input the wallet already marked spent in the mempool now
-  counts as its own.
-- Token sends and `sendToMany` skip outputs the wallet's keys cannot sign
-  for, as `sendTransaction` already did, instead of failing with
-  `Cannot derive spending key`.
-- A fee loop that ran out of rounds could broadcast a fee sized for fewer
-  inputs. The fee is now checked against the signed transaction before
-  broadcast, and a short one is refused.
-- The signet address check expected the mainnet prefix `nav`, while
-  navio-blsct encodes and decodes signet addresses as `snv`, so every signet
-  send was refused. It now expects `snv`, so mainnet and signet addresses are
-  told apart. (navio-core's signet chainparams still use `nav`.)
-- `sendTransaction`, `sendToken`, `delegateStake` and `unstake` refuse a
-  number amount with a clear error instead of `Cannot mix BigInt and other
-  types`.
-- `NavioNetwork` includes `'signet'`.
 - **`replyQuote` signs only within the maker's own terms.** It built and
   signed a maker half from whatever pending request the server returned. The
   daemon's swap intents are shared by every client of the ElectrumX server,
@@ -286,6 +222,63 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
 
 ### Fixed
 
+- **Mnemonics derive the same wallet as navio-core and navio-electrum.**
+  navio-sdk read the mnemonic entropy directly as the master key, while
+  navio-core (`KeyMan::SetupMnemonicFromEntropy`) and navio-electrum derive it
+  with EIP-2333 `derive_master_SK`, so the same phrase restored a different
+  wallet in each. New wallets and restores now use navio-core's derivation
+  (`derivation: 'core'`, the default), checked against keys from navio-core
+  and navio-electrum. Wallets created by 0.4.0 or earlier keep their keys:
+  storage without a recorded derivation loads as `'legacy'`, and restoring
+  such a phrase takes `derivation: 'legacy'`.
+- Setting a password failed to round-trip private keys whose hex starts with
+  a zero nibble: `Scalar.serialize()` drops leading zeros, and the odd-length
+  hex was mis-encoded before encryption, so the key decrypted to a different
+  value. Keys are now encrypted as 32 bytes. The cache id of an output's
+  spending key (`getSpendingKeyForOutputWithCacheBySubAddress`) used the same
+  short encoding and now uses 32 bytes too.
+- `unlock()` checks each decrypted private key against its public key. A key
+  that 0.4.0 encrypted without its last hex digit (the zero-nibble bug
+  above) is recovered and re-encrypted as 32 bytes; any other mismatching
+  key is left out with a warning instead of being loaded wrong.
+- `lock()` also forgets the mnemonic derivation, so `getMnemonicDerivation()`
+  returns null for any locked wallet, as documented.
+- `recoverBlindingKey()` reported a wallet locked while it ran as having no
+  HD seed ("view-key-only wallets cannot recover blinding keys"). It now
+  says the wallet is locked.
+- **Spends are serialized.** Two overlapping sends (`sendTransaction`,
+  `sendToMany`, token/NFT sends, collection creation, mints, `delegateStake`,
+  `unstake`) could select the same outputs before either marked them spent,
+  and the second was rejected as a double spend. Each now selects, signs,
+  broadcasts and marks its inputs spent under a per-client lock. Swap halves
+  take the same lock: `acceptQuote` through marking its inputs spent,
+  `broadcastOrder` through recording the order (which reserves its inputs),
+  and `replyQuote` for coin selection.
+- A `subtractFeeFromAmount` NAV send larger than the selected inputs built a
+  transaction with more output than input; it now fails with
+  `Insufficient funds`.
+- A manual `selectedUtxos` list naming an output twice is refused on every
+  spend path (swap halves included), as `unstake` already refused repeated
+  `stakedOutputs`.
+- The change of the wallet's own broadcasts was recorded as `received`
+  instead of `sent`, both in the mempool and once the transaction confirmed,
+  because the inputs were already marked spent when the transaction was
+  scanned. An input the wallet already marked spent in the mempool now
+  counts as its own.
+- Token sends and `sendToMany` skip outputs the wallet's keys cannot sign
+  for, as `sendTransaction` already did, instead of failing with
+  `Cannot derive spending key`.
+- A fee loop that ran out of rounds could broadcast a fee sized for fewer
+  inputs. The fee is now checked against the signed transaction before
+  broadcast, and a short one is refused.
+- The signet address check expected the mainnet prefix `nav`, while
+  navio-blsct encodes and decodes signet addresses as `snv`, so every signet
+  send was refused. It now expects `snv`, so mainnet and signet addresses are
+  told apart. (navio-core's signet chainparams still use `nav`.)
+- `sendTransaction`, `sendToken`, `delegateStake` and `unstake` refuse a
+  number amount with a clear error instead of `Cannot mix BigInt and other
+types`.
+- `NavioNetwork` includes `'signet'`.
 - **A dropped connection during sync no longer crashes Node.** The prefetch
   of the next batch of tx keys (and of the next header chunk) had no
   rejection handler until awaited, so a connection that dropped while the
@@ -334,86 +327,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
   (`MAX_P2P_MESSAGE_LENGTH`) instead of buffering it, and joins a large
   message's chunks once instead of on every chunk. During the handshake
   `connect()` fails with that reason instead of a connection timeout.
-
-### Changed
-
-- **Breaking: amounts are `bigint` throughout the storage API.**
-  `StoreOutputParams.amount` and `CreatedCollectionRecord.totalSupply` were
-  `number`, so amounts above 2^53 lost precision, and SQLite's `SUM` could
-  overflow. They are `bigint` now, like `WalletOutput.amount` and the
-  balances, and passing a `number` throws a `TypeError`. Both backends store
-  amounts as decimal strings and sum them exactly. Existing databases are
-  converted when opened: SQLite rebuilds `wallet_outputs` and
-  `created_collections` with `TEXT` amount columns (one transaction per
-  table); IndexedDB upgrades to version 8. Amounts that had already
-  overflowed keep what was left of them. Custom `IWalletDB` implementations
-  and callers of `storeWalletOutput()` / `saveCreatedCollection()` must pass
-  `bigint`.
-- Stored amounts are range-checked when read, like writes: a value that is
-  not a decimal integer, or is outside [0, 2^64 - 1] (for example a legacy
-  IndexedDB number that rounded to 2^64), leaves its output or collection
-  out of balances and listings, with one `console.warn` per row, instead of
-  making the whole balance query throw.
-- `storeWalletOutput()` (both backends) updates an output that is already
-  stored instead of replacing it: an output already marked spent stays spent,
-  with its spending transaction and height, and the original creation time is
-  kept. Re-processing a block reset spent outputs to unspent.
-- Creating or restoring a wallet over a different one drops the old wallet's
-  outputs, collections, orders, blinding keys and sync progress, and saves
-  the new wallet and its metadata, in a single transaction (both backends). A
-  failure halfway could leave the old data gone and the new wallet unsaved.
-- SQLite transactions (`saveWallet()`, `revertBlocksFrom()`, wallet creation
-  and restore, schema migrations) are serialized on the shared connection;
-  overlapping calls failed with
-  `cannot start a transaction within a transaction`.
-- `IndexedDBWalletDB` closes its connection when another tab upgrades or
-  deletes the database (later calls fail with a clear error), and `open()`
-  rejects after `blockedTimeoutMs` (new constructor option, default 10 s)
-  when an older connection blocks the upgrade, instead of hanging.
-  `IndexedDBWalletDB.deleteDatabase()` rejects when another connection keeps
-  the deletion blocked; it used to report success.
-
-- `WalletDB.saveWallet()` / `loadWallet()` (SQLite) now save and restore the
-  encryption metadata, as `IndexedDBWalletDB` already did, so an encrypted
-  wallet reloads encrypted and locked. Both backends drop the metadata when
-  an unencrypted wallet is saved over an encrypted one.
-- `KeyManager.setEncryptionParams()` clears private keys a plaintext seed had
-  derived into memory, since the wallet it describes starts locked.
-- The `'core'` derivation accepts only 24-word phrases (or 26 with the
-  birthday words), like navio-core: `generateNewMnemonic()` with a strength
-  below 256, or a shorter phrase, throws unless `derivation: 'legacy'`.
-- `getSeedForStorage()` returns `{ mnemonic, derivation, passphrase? }` for a
-  mnemonic wallet. `KeyManager.setHDSeed()` clears any stored mnemonic.
-- `seedToMnemonic()`, and `getMnemonic()` on a wallet imported from a raw
-  seed, return a phrase that restores the seed only with `'legacy'`.
-- Blinding-key API: `deriveBlindingKey()`, `deriveBlindingScalarHex()` and
-  `buildBlindingMaterial()` take a required `generation`;
-  `BLINDING_MATERIAL_SIZE` is 95; `new BlindingKeyAllocator()` throws without
-  a reserved generation when it would derive keys. The old layout is available
-  for recovery as `deriveLegacyBlindingKey()` / `deriveLegacyBlindingScalarHex()`
-  / `buildLegacyBlindingMaterial()`. `searchBlindingKey()` and
-  `recoverBlindingKey()` report the matching `generation` (`null` for the old
-  layout). New export `MAX_GENERATION_SEARCH` (32).
-- `IWalletDB` gains `reserveBlindingGeneration()`, `getBlindingGeneration()`,
-  `getUnsealedOutputBlindingKeys()` and `replaceOutputBlindingKey()`, which
-  other implementations of the interface must add; `saveOutputBlindingKey` / `getOutputBlindingKey` now carry an
-  opaque record (see `sealOutputBlindingKey` / `openOutputBlindingKey`).
-- After `changePassword()`, stored blinding scalars encrypted under the old
-  password no longer decrypt; `recoverBlindingKey()` re-derives them from the
-  seed and rewrites the row.
-- `replyQuote` throws unless the request is within a swap intent set with
-  this wallet's `setSwapIntent` (or within `bounds`). Intents set before this
-  version, or directly on the daemon, are not stored locally: set them again,
-  or pass `bounds`. `setSwapIntent` now needs an initialized client.
-- `clearSwapIntent` also takes a stored intent's `localId` (from
-  `listLocalSwapIntents`) and then drops exactly that intent. With a daemon
-  id it now drops only the newest stored intent under that id, not every one.
-- `IWalletDB` gains `saveSwapIntent` / `getSwapIntents` / `deleteSwapIntent`;
-  custom implementations must add them. New `listLocalSwapIntents()` lists
-  the wallet's own intents; `listSwapIntents()` still lists the daemon's.
-
-### Fixed
-
 - SQLite `getUnspentOutputs()` and `getPendingSpentAmount()` did not count
   NAV outputs stored with the serialized NAV token id (zero hash + `ffff…`),
   which `getBalance()` did. All three now use one filter, and the upgrade
@@ -440,16 +353,103 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow 
 - A wallet restored from a birthday mnemonic connects to the backend before
   it is created, to read the headers.
 
-## [Unreleased]
-
-### Fixed
-
 - **P2P broadcasts are no longer reported as rejected when the node accepted
   them.** Since navio-core #482 a node serves a mempool transaction to a peer
   only after its next inventory pass to that peer (every ~5 s on average), so
   the output lookup `broadcastTransaction` uses to confirm acceptance answered
   `notfound` for a transaction the node had just accepted. The lookup is now
   retried for up to 30 s; a rejected transaction takes that long to report.
+- SQLite statements read all their rows on the first step instead of holding a
+  cursor open. A query overlapping a write on the same connection failed it
+  with `This database connection is busy executing a query`.
+- Restoring a mnemonic over the unencrypted wallet it already holds dropped the
+  sub-addresses past the default pools; they are kept.
+- `ElectrumClient.connect()` right after a `disconnect()` that cancelled a
+  connection attempt starts a new one instead of failing with it.
+- P2P header sync stops when a peer keeps repeating headers already known.
+
+### Added
+
+- `MnemonicDerivation` (`'core' | 'legacy'`) and `MnemonicOptions`
+  (`{ derivation?, passphrase? }`), taken by
+  `KeyManager.setHDSeedFromMnemonic()`, `mnemonicToScalar()`,
+  `generateNewMnemonic()` and `restoreWalletFromMnemonic()` on both storage
+  backends; `createWallet()` takes `{ passphrase? }`. `NavioClient` takes
+  `mnemonicDerivation` and `mnemonicPassphrase`.
+- Optional BIP39 passphrase (`'core'` only), as navio-core's
+  `mnemonic_passphrase`: used as raw UTF-8 without NFKD, and ASCII-only for a
+  new wallet.
+- `KeyManager.getMnemonicDerivation()`.
+- `RestoreMnemonicOptions` (`MnemonicOptions` plus `replaceExisting`), taken
+  by `restoreWalletFromMnemonic()`; `NavioClient` takes
+  `replaceExistingWallet`.
+- SQLite `master_seed` gains `mnemonic_derivation` and `mnemonic_passphrase`
+  columns; the IndexedDB `mnemonic` record gains `derivation` and
+  `passphrase`. The encrypted seed carries both too.
+- **Unconfirmed spends are released when the transaction is gone.** A
+  broadcast transaction that never confirmed left its inputs spent forever
+  and its unconfirmed change in the balance. Spends are now timestamped
+  (SQLite `spent_at` column, IndexedDB `spentAt` field), and `sync()`, once
+  at the tip, asks the backend about transactions unconfirmed for longer than
+  `pendingSpendTimeoutMs` (default 30 minutes, 0 disables), provided the
+  wallet is still at the tip when the sync ends. If the backend definitively
+  no longer has one, its inputs are marked unspent and its unconfirmed outputs
+  deleted; if the backend cannot answer, nothing changes. On the P2P backend
+  the answer is never definitive, so nothing is released automatically there.
+  `TransactionKeysSync.checkPendingSpends()` runs the check on its own.
+- `NavioClient.getPendingSpends()` and `releasePendingSpend(txId)`, the
+  manual override, which does not ask the backend.
+- `IWalletDB.getPendingSpends()` and `releasePendingSpend(spentTxHash)`.
+- `SyncProvider.hasTransaction(txHash)` (optional), implemented by the
+  Electrum provider (`blockchain.transaction.get`, `ElectrumClient.hasTransaction`)
+  and the P2P provider (getdata): `true` found, `false` definitively not
+  found, `null` unknown. The P2P provider returns `null` instead of `false`:
+  a node's `notfound` also covers a transaction it holds but withholds under
+  its relay rules (stem phase, or not yet in an inventory pass to this
+  connection), which includes this wallet's own just-sent transactions. `isTransactionNotFoundError()` tells the Electrum "not found" error
+  apart from others.
+
+### Changed
+
+- Stored amounts are range-checked when read, like writes: a value that is
+  not a decimal integer, or is outside [0, 2^64 - 1] (for example a legacy
+  IndexedDB number that rounded to 2^64), leaves its output or collection
+  out of balances and listings, with one `console.warn` per row, instead of
+  making the whole balance query throw.
+- `storeWalletOutput()` (both backends) updates an output that is already
+  stored instead of replacing it: an output already marked spent stays spent,
+  with its spending transaction and height, and the original creation time is
+  kept. Re-processing a block reset spent outputs to unspent.
+- Creating or restoring a wallet over a different one drops the old wallet's
+  outputs, collections, orders, blinding keys and sync progress, and saves
+  the new wallet and its metadata, in a single transaction (both backends). A
+  failure halfway could leave the old data gone and the new wallet unsaved.
+- SQLite transactions (`saveWallet()`, `revertBlocksFrom()`, wallet creation
+  and restore, schema migrations) are serialized on the shared connection;
+  overlapping calls failed with
+  `cannot start a transaction within a transaction`.
+- `IndexedDBWalletDB` closes its connection when another tab upgrades or
+  deletes the database (later calls fail with a clear error), and `open()`
+  rejects after `blockedTimeoutMs` (new constructor option, default 10 s)
+  when an older connection blocks the upgrade, instead of hanging.
+  `IndexedDBWalletDB.deleteDatabase()` rejects when another connection keeps
+  the deletion blocked; it used to report success.
+- `WalletDB.saveWallet()` / `loadWallet()` (SQLite) now save and restore the
+  encryption metadata, as `IndexedDBWalletDB` already did, so an encrypted
+  wallet reloads encrypted and locked. Both backends drop the metadata when
+  an unencrypted wallet is saved over an encrypted one.
+- `KeyManager.setEncryptionParams()` clears private keys a plaintext seed had
+  derived into memory, since the wallet it describes starts locked.
+- The `'core'` derivation accepts only 24-word phrases (or 26 with the
+  birthday words), like navio-core: `generateNewMnemonic()` with a strength
+  below 256, or a shorter phrase, throws unless `derivation: 'legacy'`.
+- `getSeedForStorage()` returns `{ mnemonic, derivation, passphrase? }` for a
+  mnemonic wallet. `KeyManager.setHDSeed()` clears any stored mnemonic.
+- `seedToMnemonic()`, and `getMnemonic()` on a wallet imported from a raw
+  seed, return a phrase that restores the seed only with `'legacy'`.
+- After `changePassword()`, stored blinding scalars encrypted under the old
+  password no longer decrypt; `recoverBlindingKey()` re-derives them from the
+  seed and rewrites the row.
 
 ## [0.4.0] - 2026-10-17
 
