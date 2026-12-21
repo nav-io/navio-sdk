@@ -41,7 +41,7 @@ import * as blsctModule from '@nav-io/navio-blsct';
 import type { IDatabaseAdapter, DatabaseAdapterOptions, RowObject } from './database-adapter';
 import { createDatabaseAdapter } from './database-adapter';
 import { SEALED_BLINDING_KEY_PREFIX } from './output-blinding-key-store';
-import type { SyncState, StoreOutputParams, TxType, CreatedCollectionRecord, SubAddressEntry, StandingOrderRow, PendingSpend, SwapIntentRow } from './wallet-db.interface';
+import type { SyncState, StoreOutputParams, TxType, CreatedCollectionRecord, SubAddressEntry, StandingOrderRow, PendingSpend, SwapIntentRow, TokenRegistryEntry } from './wallet-db.interface';
 export type { SyncState, WalletOutput, WalletMetadata, StoreOutputParams, IWalletDB, TxType, CreatedCollectionRecord, SubAddressEntry, PendingSpend } from './wallet-db.interface';
 
 // WalletOutput is re-exported from wallet-db.interface.ts
@@ -574,6 +574,20 @@ export class WalletDB {
     } catch {
       // Column already exists – ignore
     }
+
+    // Collection info from the token registry, so balances show names as soon
+    // as the wallet opens. Added by CREATE TABLE IF NOT EXISTS on existing
+    // databases; an empty table just means the first lookups go to the server.
+    await this.adapter.run(`
+      CREATE TABLE IF NOT EXISTS token_registry (
+        public_token_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        metadata TEXT NOT NULL,
+        total_supply TEXT NOT NULL,
+        minted_nft TEXT NOT NULL,
+        fetched_at INTEGER NOT NULL
+      )
+    `);
 
     // Migrate existing databases: add tx_type and timestamp columns if missing
     try {
@@ -1440,6 +1454,8 @@ export class WalletDB {
    * detected them: kept across a restore with a different seed they show up
    * in the new wallet's balance and get selected as inputs, and the spend
    * then fails with "does not map to a known sub-address in this wallet".
+   * The token registry entries go too: the token data is public, but which
+   * collections are cached says which ones the previous wallet held.
    * Restoring the same seed again keeps everything (no re-sync needed).
    * Must run inside a transaction (see replaceWallet).
    */
@@ -1456,6 +1472,7 @@ export class WalletDB {
     await this.adapter.run('DELETE FROM swap_intents');
     // Another seed's blinding scalars are not ours and can never verify.
     await this.adapter.run('DELETE FROM output_blinding_keys');
+    await this.adapter.run('DELETE FROM token_registry');
     await this.clearSyncData();
   }
 
@@ -1566,6 +1583,53 @@ export class WalletDB {
     ]);
     await stmt.free();
     await this.persistToDisk();
+  }
+
+  async saveTokenRegistryEntry(entry: TokenRegistryEntry): Promise<void> {
+    if (!this.adapter) throw new Error('Database not open');
+    const totalSupply = encodeAmount(entry.totalSupply, 'totalSupply');
+    const stmt = await this.adapter.prepare(`
+      INSERT OR REPLACE INTO token_registry
+      (public_token_id, kind, metadata, total_supply, minted_nft, fetched_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    await stmt.run([
+      entry.publicTokenId,
+      entry.kind,
+      JSON.stringify(entry.metadata),
+      totalSupply,
+      JSON.stringify(entry.mintedNft),
+      entry.fetchedAt,
+    ]);
+    await stmt.free();
+    await this.persistToDisk();
+  }
+
+  async getTokenRegistryEntry(publicTokenId: string): Promise<TokenRegistryEntry | null> {
+    if (!this.adapter) throw new Error('Database not open');
+    const stmt = await this.adapter.prepare(
+      'SELECT public_token_id, kind, metadata, total_supply, minted_nft, fetched_at FROM token_registry WHERE public_token_id = ?'
+    );
+    stmt.bind([publicTokenId]);
+    let entry: TokenRegistryEntry | null = null;
+    if (await stmt.step()) {
+      const row = await stmt.getAsObject();
+      // A corrupt supply reads as no entry, with a warning, so the caller asks
+      // the server again and the next save replaces the row.
+      const totalSupply = readStoredAmount(row.total_supply, `token registry entry ${publicTokenId}`);
+      if (totalSupply !== null) {
+        entry = {
+          publicTokenId: String(row.public_token_id),
+          kind: String(row.kind) as TokenRegistryEntry['kind'],
+          metadata: JSON.parse(String(row.metadata)),
+          totalSupply,
+          mintedNft: JSON.parse(String(row.minted_nft)),
+          fetchedAt: Number(row.fetched_at),
+        };
+      }
+    }
+    await stmt.free();
+    return entry;
   }
 
   async saveStandingOrder(row: StandingOrderRow): Promise<void> {

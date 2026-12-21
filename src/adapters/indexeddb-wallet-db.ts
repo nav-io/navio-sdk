@@ -39,7 +39,7 @@ import type {
   WalletMetadata,
   StoreOutputParams,
   TxType,
-  CreatedCollectionRecord, SubAddressEntry, StandingOrderRow, PendingSpend, SwapIntentRow } from '../wallet-db.interface';
+  CreatedCollectionRecord, SubAddressEntry, StandingOrderRow, PendingSpend, SwapIntentRow, TokenRegistryEntry } from '../wallet-db.interface';
 
 // v2: adds the createdCollections store
 // v3: adds the standingOrders store
@@ -49,7 +49,8 @@ import type {
 // v7: adds the swapIntents store
 // v8: amounts (walletOutputs.amount, createdCollections.totalSupply) are
 //     decimal strings, and NAV outputs carry tokenId null (converted on upgrade)
-const IDB_VERSION = 8;
+// v9: adds the tokenRegistry store
+const IDB_VERSION = 9;
 
 /** How long open() and deleteDatabase() wait for other connections to close. */
 const DEFAULT_BLOCKED_TIMEOUT_MS = 10_000;
@@ -68,6 +69,9 @@ const FOREIGN_WALLET_DATA_STORES = [
   'walletOutputs', 'createdCollections', 'standingOrders', 'swapIntents',
   // Another seed's blinding scalars are not ours and can never verify.
   'outputBlindingKeys',
+  // Public token data, but which collections are cached says which ones the
+  // previous wallet held.
+  'tokenRegistry',
   // Sync progress
   'syncState', 'txKeys', 'blockHashes',
 ];
@@ -253,6 +257,7 @@ export class IndexedDBWalletDB implements IWalletDB {
       // forgotten generation is one that gets handed out again.
       ['blindingGenerations', { keyPath: 'anchorOutid' }],
       ['swapIntents', { keyPath: 'localId' }],
+      ['tokenRegistry', { keyPath: 'publicTokenId' }],
     ];
     for (const [name, opts] of stores) {
       if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, opts);
@@ -1145,6 +1150,22 @@ export class IndexedDBWalletDB implements IWalletDB {
       ...record,
       totalSupply: encodeAmount(record.totalSupply, 'totalSupply'),
     });
+  }
+
+  async saveTokenRegistryEntry(entry: TokenRegistryEntry): Promise<void> {
+    await this.put('tokenRegistry', {
+      ...entry,
+      totalSupply: encodeAmount(entry.totalSupply, 'totalSupply'),
+    });
+  }
+
+  async getTokenRegistryEntry(publicTokenId: string): Promise<TokenRegistryEntry | null> {
+    const rec = await this.get<any>('tokenRegistry', publicTokenId);
+    if (!rec) return null;
+    // A corrupt supply reads as no entry, with a warning, so the caller asks
+    // the server again and the next save replaces the record.
+    const totalSupply = readStoredAmount(rec.totalSupply, `token registry entry ${publicTokenId}`);
+    return totalSupply === null ? null : { ...rec, totalSupply };
   }
 
   async saveOutputBlindingKey(outputHash: string, blindingKeyPrivate: string): Promise<void> {
