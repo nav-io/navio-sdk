@@ -123,7 +123,7 @@ describe('NavioClient spend safety', () => {
       outputIndex: 0,
       blockHeight: 10,
       outputData: '',
-      amount: Number(amount),
+      amount: amount,
       gamma: '01',
       memo: null,
       tokenId,
@@ -267,9 +267,8 @@ describe('NavioClient spend safety', () => {
         ]);
 
         expect(await spentBy(big)).toBe(sent.txId);
-        expect(replied.inputs).toEqual([quoted]);
-        // The sent quote's coin is reserved, so the order takes the next one.
-        expect(ordered.inputs).toEqual([offered]);
+        // Either may run first; neither takes the coin the other reserved.
+        expect([...replied.inputs, ...ordered.inputs].sort()).toEqual([quoted, offered].sort());
       });
 
       it('refuse an output listed twice', async () => {
@@ -308,7 +307,7 @@ describe('NavioClient spend safety', () => {
         outputIndex: 1,
         blockHeight: 0,
         outputData: '',
-        amount: Number(9n * NAV),
+        amount: 9n * NAV,
         gamma: '0',
         memo: null,
         tokenId: null,

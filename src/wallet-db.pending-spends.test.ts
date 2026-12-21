@@ -13,7 +13,7 @@ function output(outputHash: string, txHash: string, blockHeight: number): StoreO
     outputIndex: 0,
     blockHeight,
     outputData: '',
-    amount: 1_000,
+    amount: 1_000n,
     gamma: '01',
     memo: null,
     tokenId: null,
