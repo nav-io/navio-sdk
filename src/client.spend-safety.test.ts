@@ -182,19 +182,20 @@ describe('NavioClient spend safety', () => {
     });
 
     describe('swap halves', () => {
+      const SWAP_TX = 'ab'.repeat(32);
       const QUOTE = {
         quote_id: 'q1',
         fill: 500,
         sell_cost: Number(NAV),
         price: 0,
-        order_expiry: 999,
+        order_expiry: Math.floor(Date.now() / 1000) + 600,
       };
       let electrum: Record<string, ReturnType<typeof vi.fn>>;
 
       beforeEach(() => {
         electrum = {
           rfqListQuotes: vi.fn(async () => [QUOTE]),
-          rfqAcceptQuote: vi.fn(async () => 'swap-tx'),
+          rfqAcceptQuote: vi.fn(async () => SWAP_TX),
           swapSendQuote: vi.fn(async () => 'quote-id'),
           swapBroadcastOrder: vi.fn(async () => 'order-id'),
         };
@@ -214,12 +215,19 @@ describe('NavioClient spend safety', () => {
       const reply = (selectedUtxos?: string[]) =>
         client.replyQuote({
           request: {
-            uuid: 'u1',
+            uuid: 'cd'.repeat(32),
             buyTokenId: null,
             sellTokenId: RPC_TOKEN_HASH,
             fill: NAV,
             sellCost: 500n,
-            replyKey: '00',
+            replyKey: 'ef'.repeat(48),
+          },
+          bounds: {
+            tokenInId: null,
+            tokenOutId: RPC_TOKEN_HASH,
+            minSize: 1n,
+            maxSize: NAV,
+            priceMin: 1n,
           },
           selectedUtxos,
         });
@@ -242,14 +250,15 @@ describe('NavioClient spend safety', () => {
           accept(),
         ]);
 
-        expect(accepted.txId).toBe('swap-tx');
+        expect(accepted.txId).toBe(SWAP_TX);
         expect(await spentBy(big)).toBe(sent.txId);
-        expect(await spentBy(small)).toBe('swap-tx');
+        expect(await spentBy(small)).toBe(SWAP_TX);
       });
 
       it('maker halves wait for an overlapping send', async () => {
         const big = await fund('a5'.repeat(32), 10n * NAV);
-        const small = await fund('a6'.repeat(32), 9n * NAV);
+        const quoted = await fund('a6'.repeat(32), 9n * NAV);
+        const offered = await fund('a8'.repeat(32), 8n * NAV);
 
         const [sent, replied, ordered] = await Promise.all([
           client.sendTransaction({ address: testAddress(17), amount: NAV }),
@@ -258,8 +267,9 @@ describe('NavioClient spend safety', () => {
         ]);
 
         expect(await spentBy(big)).toBe(sent.txId);
-        expect(replied.inputs).toEqual([small]);
-        expect(ordered.inputs).toEqual([small]);
+        expect(replied.inputs).toEqual([quoted]);
+        // The sent quote's coin is reserved, so the order takes the next one.
+        expect(ordered.inputs).toEqual([offered]);
       });
 
       it('refuse an output listed twice', async () => {
