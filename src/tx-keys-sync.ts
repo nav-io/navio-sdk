@@ -14,10 +14,14 @@ import { KeyManager } from './key-manager';
 import type { BlockTransactionKeys, TransactionKeys } from './electrum';
 import type { IWalletDB, SyncState, TxType } from './wallet-db.interface';
 import * as blsctModule from '@nav-io/navio-blsct';
-import { sha256 } from '@noble/hashes/sha256';
 import { canonicalAnchorOutid, searchBlindingKey } from './blinding-key';
 import { ensureOutputBlindingKeysSealed, sealOutputBlindingKey } from './output-blinding-key-store';
-import { parseOutputHex, parseTransaction, type ParsedOutput } from './p2p-block-parser';
+import {
+  hash256Display,
+  parseOutputHex,
+  parseTransaction,
+  type ParsedOutput,
+} from './p2p-block-parser';
 import { isStakedCommitmentOutput, isStakedCommitmentOutputHex } from './staking';
 import { isNavTokenId } from './storage-codec';
 
@@ -215,6 +219,96 @@ export class DeepReorgError extends Error {
 }
 
 /**
+ * Thrown by sync() when the server's data does not match the hash it is
+ * served under: an output whose serialization does not hash to its output
+ * hash or whose keys differ from the keys the server listed for it, or a
+ * transaction that does not hash to its id. Without the check a malicious or
+ * broken server could make the wallet record any amount it liked.
+ *
+ * Nothing from the failing batch is written: a batch's outputs are fetched
+ * and checked before any of its rows are stored, and the sync state stays at
+ * the last good batch, so the next sync retries from there (against a server
+ * that answers correctly).
+ */
+export class SyncVerificationError extends Error {
+  constructor(message: string) {
+    super(`Server returned inconsistent data: ${message}`);
+    this.name = 'SyncVerificationError';
+  }
+}
+
+/**
+ * How many times one sync() call restarts a pass after the chain changed
+ * between fetching a batch's keys and its headers, before giving up.
+ */
+const MAX_SYNC_RESTARTS = 3;
+
+/**
+ * The chain changed under a sync pass: the keys and the headers of a batch
+ * may come from different branches. Internal; sync() restarts the pass.
+ */
+class ChainChangedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ChainChangedError';
+  }
+}
+
+/**
+ * What sync expects of an output it found to be the wallet's: the output
+ * hash and keys from the block's tx keys (lowercase hex).
+ */
+interface ExpectedOutputKeys {
+  outputHash: string;
+  blindingKey: string;
+  spendingKey: string;
+  viewTag: number;
+  /** Only the P2P provider lists it */
+  ephemeralKey: string | null;
+}
+
+/** An output of the wallet, fetched, verified and recovered before its batch is written. */
+interface VerifiedOwnOutput {
+  /** Index in the transaction's key list */
+  outputIndex: number;
+  outputHash: string;
+  blindingKey: string;
+  spendingKey: string;
+  /** Serialized output as the server served it ('' when it served none) */
+  outputHex: string;
+  ephemeralKey: string | null;
+  recovered: { amount: bigint; gamma: string; memo: string | null; tokenIdHex: string | null };
+}
+
+/**
+ * The hash a transaction's rows are stored under: the one listed with its
+ * keys, or a placeholder from its position in the block.
+ */
+function txHashOf(txKeys: TransactionKeys, height: number, index: number): string {
+  let txHash = txKeys.txHash;
+  if (!txHash && txKeys.keys && typeof txKeys.keys === 'object') {
+    txHash = (txKeys.keys as any).txHash || (txKeys.keys as any).hash || '';
+  }
+  return txHash || `block_${height}_tx_${index}`;
+}
+
+/** Counters carried across the passes of one sync() call. */
+interface SyncPassProgress {
+  blocksProcessed: number;
+  txKeysSynced: number;
+}
+
+/**
+ * Mark a promise that may never be awaited (a prefetch) as observed, so its
+ * rejection cannot crash Node as an unhandled rejection. Returns the same
+ * promise: awaiting it still throws.
+ */
+function observed<T>(promise: Promise<T>): Promise<T> {
+  promise.catch(() => undefined);
+  return promise;
+}
+
+/**
  * Transaction Keys Sync Manager
  *
  * Can be initialized with either:
@@ -229,6 +323,8 @@ export class TransactionKeysSync {
   private keyManager: KeyManager | null = null;
   private syncState: SyncState | null = null;
   private blockHashRetention: number = 10000;
+  /** Tail of the queue that serializes sync() calls; never rejects. */
+  private syncQueue: Promise<void> = Promise.resolve();
 
   /**
    * Create a new TransactionKeysSync instance
@@ -261,7 +357,7 @@ export class TransactionKeysSync {
       getChainTip: async () => {
         const height = await client.getChainTipHeight();
         const header = await client.getBlockHeader(height);
-        const hash = Buffer.from(sha256(sha256(Buffer.from(header, 'hex')))).reverse().toString('hex');
+        const hash = hash256Display(Buffer.from(header, 'hex'));
         return { height, hash };
       },
       getBlockHeader: (height: number) => client.getBlockHeader(height),
@@ -358,15 +454,81 @@ export class TransactionKeysSync {
   }
 
   /**
-   * Synchronize transaction keys from Electrum server
+   * Synchronize transaction keys from the sync provider.
+   *
+   * Calls are serialized: a sync() made while another is running (for
+   * example `client.sync()` during a background sync) waits for that one to
+   * finish and then runs with its own options.
+   *
    * @param options - Sync options
    * @returns Number of transaction keys synced
+   * @throws SyncVerificationError if the server's data does not hash to what
+   *   it claims; nothing from the batch holding it is written
    */
-  async sync(options: SyncOptions = {}): Promise<number> {
+  sync(options: SyncOptions = {}): Promise<number> {
+    const run = this.syncQueue.then(() => this.runSync(options));
+    // The queue only orders runs; each caller sees its own result.
+    this.syncQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  /**
+   * One serialized sync() call: sync passes, restarted when the chain changes
+   * under a pass (at most {@link MAX_SYNC_RESTARTS} times).
+   */
+  private async runSync(options: SyncOptions): Promise<number> {
     if (!this.keyManager) {
       await this.initialize();
     }
 
+    // Update retention setting
+    this.blockHashRetention = options.blockHashRetention ?? 10000;
+
+    const progress: SyncPassProgress = { blocksProcessed: 0, txKeysSynced: 0 };
+    let startHeight = options.startHeight;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.syncPass({ ...options, startHeight }, progress);
+        return progress.txKeysSynced;
+      } catch (error) {
+        if (!(error instanceof ChainChangedError)) {
+          throw error;
+        }
+        if (attempt >= MAX_SYNC_RESTARTS) {
+          throw new Error(
+            `The chain kept changing during sync (${error.message}); ` +
+              `gave up after ${MAX_SYNC_RESTARTS + 1} attempts. Nothing past height ` +
+              `${this.getLastSyncedHeight()} was stored; sync again later.`
+          );
+        }
+        // Batches already committed stay; the next pass checks them for a
+        // reorg and continues after the last one.
+        if (progress.blocksProcessed > 0) {
+          startHeight = undefined;
+        }
+      }
+    }
+  }
+
+  /**
+   * One pass from the start height to the chain tip seen when it began.
+   *
+   * Before anything else is fetched it records the hash of the block at the
+   * end height (the anchor). Every batch is checked against it after its keys
+   * and headers arrived: while the anchor block is unchanged, so is every
+   * block below it, so the keys, the headers and the reorg check all describe
+   * one chain. A changed anchor (or a provider block hash that differs from
+   * the header) throws ChainChangedError before the batch is stored.
+   *
+   * Each batch is fetched and verified in full before any of it is written,
+   * so a batch that fails leaves nothing behind. Rows that an interrupted
+   * write left above the last synced height are removed first
+   * (discardInterruptedBatch).
+   */
+  private async syncPass(options: SyncOptions, progress: SyncPassProgress): Promise<void> {
     const {
       startHeight,
       endHeight,
@@ -375,23 +537,34 @@ export class TransactionKeysSync {
       verifyHashes = true,
       saveInterval = 100,
       keepTxKeys = false,
-      blockHashRetention = 10000,
       pendingSpendTimeoutMs = DEFAULT_PENDING_SPEND_TIMEOUT_MS,
     } = options;
 
-    // Update retention setting
-    this.blockHashRetention = blockHashRetention;
-
     const chainTip = await this.syncProvider.getChainTipHeight();
-    const syncEndHeight = endHeight ?? chainTip;
+    // Blocks past the tip seen here are left for the next sync: the anchor
+    // below does not cover them.
+    const syncEndHeight = Math.min(endHeight ?? chainTip, chainTip);
+
+    const anchor =
+      verifyHashes && syncEndHeight >= 0
+        ? { height: syncEndHeight, hash: await this.fetchBlockHash(syncEndHeight) }
+        : null;
 
     // Check for a reorganization before choosing where to start: a revert
     // moves lastSyncedHeight back to the fork, and the replacement blocks from
     // there on must be scanned. This also runs when the tip did not advance,
     // since a reorg can replace the tip block at the same height.
+    await this.discardInterruptedBatch();
+
     let reorgInfo: ReorganizationInfo | null = null;
     if (this.syncState && verifyHashes) {
-      reorgInfo = await this.checkReorganization(this.syncState.lastSyncedHeight, chainTip);
+      // When already synced the anchor is the block the check compares, so
+      // it is not fetched twice.
+      reorgInfo = await this.checkReorganization(
+        this.syncState.lastSyncedHeight,
+        chainTip,
+        anchor ?? undefined
+      );
       if (reorgInfo) {
         if (stopOnReorg) {
           throw new ReorgError(reorgInfo);
@@ -426,18 +599,16 @@ export class TransactionKeysSync {
       if (syncEndHeight >= chainTip) {
         await this.checkPendingSpendsQuietly(pendingSpendTimeoutMs);
       }
-      return 0;
+      return;
     }
 
-    let totalTxKeysSynced = 0;
     let currentHeight = syncStartHeight;
-    let blocksProcessed = 0;
     let lastSaveHeight = syncStartHeight - 1;
 
-    // Pipeline: prefetch the next batch of tx keys + headers while
-    // processing the current batch, eliminating the ~2s pause between batches.
-    // The first batch is fetched inside the loop; subsequent batches are
-    // prefetched at the end of each iteration so the download overlaps with
+    // Pipeline: prefetch the next batch of tx keys while processing the
+    // current batch, eliminating the ~2s pause between batches. The first
+    // batch is fetched inside the loop; subsequent batches are prefetched as
+    // soon as the current one arrives so the download overlaps with
     // processing.
 
     let pendingRangePromise: Promise<{ blocks: BlockTransactionKeys[]; nextHeight: number }> | null = null;
@@ -475,21 +646,45 @@ export class TransactionKeysSync {
       }
 
       // Immediately start prefetching the NEXT batch of tx keys so it
-      // downloads in parallel with our processing of the current batch.
+      // downloads in parallel with our processing of the current batch. This
+      // batch can still throw before the prefetch is awaited, so a rejection
+      // must not go unobserved (Node exits on an unhandled rejection).
       if (nextBatchHeight <= syncEndHeight) {
-        pendingRangePromise = this.syncProvider.getBlockTransactionKeysRange(nextBatchHeight);
+        pendingRangePromise = observed(
+          this.syncProvider.getBlockTransactionKeysRange(nextBatchHeight)
+        );
       }
 
-      // Header pipeline: one-ahead prefetch so the next chunk loads while we process the current one
-      const CS = TransactionKeysSync.HEADER_CHUNK_SIZE;
-      let chunkStart = firstHeight;
-      let currentHeaders = await this.fetchHeaderChunk(chunkStart, CS);
-      let nextChunkStart = chunkStart + CS;
-      let nextHeadersPromise: Promise<Map<number, string>> | null =
-        nextChunkStart <= lastHeight ? this.fetchHeaderChunk(nextChunkStart, CS) : null;
+      // All headers of the batch, fetched after its keys so that the anchor
+      // check below covers both.
+      const headers = await this.fetchHeaderRange(firstHeight, lastHeight);
+      if (anchor) {
+        await this.verifyBatchChain(blocksToProcess, headers, anchor);
+      }
 
+      // Everything the batch needs from the server is fetched and checked
+      // before any of it is written, so a batch that fails (a
+      // SyncVerificationError, a network error) leaves nothing behind.
+      const blockInfo = blocksToProcess.map(block => {
+        const headerHex = headers.get(block.height);
+        if (!headerHex) {
+          throw new Error(`Server returned no header for block ${block.height}`);
+        }
+        // Block timestamp and PoS flag from the 80-byte header
+        let timestamp = 0;
+        let isPoS = false;
+        if (headerHex.length >= 160) {
+          const headerBytes = Buffer.from(headerHex, 'hex');
+          timestamp = headerBytes.readUInt32LE(68);
+          const blockVersion = headerBytes.readInt32LE(0);
+          isPoS = (blockVersion & 0x01000000) !== 0;
+        }
+        return { hash: this.extractBlockHash(headerHex), timestamp, isPoS };
+      });
+      const ownOutputs = await this.fetchBatchOwnOutputs(blocksToProcess);
+
+      // From here on only the local database is touched.
       let lastBlockHash = '';
-      // Process each block using the current chunk; when we cross into the next chunk, swap and prefetch
       for (let blockIdx = 0; blockIdx < blocksToProcess.length; blockIdx++) {
         const block = blocksToProcess[blockIdx];
 
@@ -499,60 +694,47 @@ export class TransactionKeysSync {
           await yieldToMainThread();
         }
 
-        if (!currentHeaders.has(block.height) && nextHeadersPromise) {
-          currentHeaders = await nextHeadersPromise;
-          nextHeadersPromise = null;
-          chunkStart = nextChunkStart;
-          nextChunkStart = chunkStart + CS;
-          if (nextChunkStart <= lastHeight) {
-            nextHeadersPromise = this.fetchHeaderChunk(nextChunkStart, CS);
-          }
-        }
-        const headerHex = currentHeaders.get(block.height)!;
-        const blockHash = this.extractBlockHash(headerHex);
+        const { hash: blockHash, timestamp: blockTimestamp, isPoS } = blockInfo[blockIdx];
         lastBlockHash = blockHash;
-
-        // Extract block timestamp and PoS flag from the 80-byte header
-        let blockTimestamp = 0;
-        let isPoS = false;
-        if (headerHex && headerHex.length >= 160) {
-          const headerBytes = Buffer.from(headerHex, 'hex');
-          blockTimestamp = headerBytes.readUInt32LE(68);
-          const blockVersion = headerBytes.readInt32LE(0);
-          isPoS = (blockVersion & 0x01000000) !== 0;
-        }
 
         // Reorgs are caught by the check before this loop: once the block at
         // lastSyncedHeight matches the server, every block below it does too.
+        // The block hash is written before the block's other rows, so that
+        // discardInterruptedBatch() can tell a batch was cut short.
         await this.storeBlockHash(block.height, blockHash, chainTip);
 
-        const txKeysCount = await this.storeBlockTransactionKeys(block, blockHash, keepTxKeys, blockTimestamp, isPoS);
+        const txKeysCount = await this.storeBlockTransactionKeys(
+          block,
+          ownOutputs,
+          keepTxKeys,
+          blockTimestamp,
+          isPoS
+        );
 
         if (this.keyManager) {
           await this.processBlockForSpentOutputs(block, blockHash);
         }
 
-        totalTxKeysSynced += txKeysCount;
-        blocksProcessed++;
+        progress.txKeysSynced += txKeysCount;
+        progress.blocksProcessed++;
 
         if (onProgress) {
-          onProgress(block.height, syncEndHeight, blocksProcessed, totalTxKeysSynced, false);
+          onProgress(block.height, syncEndHeight, progress.blocksProcessed, progress.txKeysSynced, false);
         }
       }
 
       // Update sync state after processing batch (lastBlockHash was set in the loop)
-      const lastBlock = blocksToProcess[blocksToProcess.length - 1];
       await this.updateSyncState({
-        lastSyncedHeight: lastBlock.height,
+        lastSyncedHeight: lastHeight,
         lastSyncedHash: lastBlockHash,
-        totalTxKeysSynced: (this.syncState?.totalTxKeysSynced ?? 0) + totalTxKeysSynced,
+        totalTxKeysSynced: (this.syncState?.totalTxKeysSynced ?? 0) + progress.txKeysSynced,
         lastSyncTime: Date.now(),
         chainTipAtLastSync: chainTip,
       });
 
-      if (saveInterval > 0 && lastBlock.height - lastSaveHeight >= saveInterval) {
+      if (saveInterval > 0 && lastHeight - lastSaveHeight >= saveInterval) {
         await this.walletDB.saveDatabase();
-        lastSaveHeight = lastBlock.height;
+        lastSaveHeight = lastHeight;
       }
 
       currentHeight = nextBatchHeight;
@@ -567,8 +749,68 @@ export class TransactionKeysSync {
 
     // Final save after sync completes to ensure state is persisted
     await this.walletDB.saveDatabase();
+  }
 
-    return totalTxKeysSynced;
+  /**
+   * Remove what an interrupted batch wrote above the last synced height.
+   *
+   * A batch is fetched and verified before any of it is written, but its
+   * writes are separate operations and the sync state moves only after the
+   * last one. A crash or storage error in between leaves rows above
+   * lastSyncedHeight that the reorg check does not look at: if those heights
+   * were replaced before the retry, outputs from the abandoned branch would
+   * stay. A batch writes each block's hash before its other rows, so a block
+   * hash stored at lastSyncedHeight + 1 means one was cut short; everything
+   * from there on is reverted (the pass writes it again).
+   */
+  private async discardInterruptedBatch(): Promise<void> {
+    if (!this.syncState || this.syncState.lastSyncedHeight < 0) {
+      return;
+    }
+    const from = this.syncState.lastSyncedHeight + 1;
+    if ((await this.getStoredBlockHash(from)) === null) {
+      return;
+    }
+    await this.walletDB.revertBlocksFrom(from, this.syncState);
+    await this.walletDB.saveDatabase();
+  }
+
+  /**
+   * Check that a batch's keys and headers describe the chain the pass
+   * started on: each block hash the provider reported matches the header at
+   * its height, and the anchor block is still the server's block at the
+   * anchor height.
+   * @throws ChainChangedError on any mismatch
+   */
+  private async verifyBatchChain(
+    blocks: BlockTransactionKeys[],
+    headers: Map<number, string>,
+    anchor: { height: number; hash: string }
+  ): Promise<void> {
+    for (const block of blocks) {
+      const headerHex = headers.get(block.height);
+      if (block.hash && headerHex) {
+        const headerHash = this.extractBlockHash(headerHex);
+        if (block.hash.toLowerCase() !== headerHash) {
+          throw new ChainChangedError(
+            `block ${block.height}: keys are from ${block.hash}, header is ${headerHash}`
+          );
+        }
+      }
+    }
+    const anchorHash = await this.fetchBlockHash(anchor.height);
+    if (anchorHash !== anchor.hash) {
+      throw new ChainChangedError(
+        `block ${anchor.height} changed from ${anchor.hash} to ${anchorHash}`
+      );
+    }
+  }
+
+  /** Hash of the server's block at `height`. */
+  private async fetchBlockHash(height: number): Promise<string> {
+    return this.extractBlockHash(
+      await this.withRetry(() => this.syncProvider.getBlockHeader(height))
+    );
   }
 
   /**
@@ -730,13 +972,16 @@ export class TransactionKeysSync {
    *
    * @param lastSynced - Last synced height
    * @param chainTip - Server chain tip height
+   * @param known - A block hash just fetched from the server, used instead of
+   *   fetching it again when it is the block compared
    * @returns Reorganization info if detected, null otherwise
    * @throws DeepReorgError if no matching block is found within the depth
    *   limit, or the walk reaches a height with no stored hash
    */
   private async checkReorganization(
     lastSynced: number,
-    chainTip: number
+    chainTip: number,
+    known?: { height: number; hash: string }
   ): Promise<ReorganizationInfo | null> {
     if (!this.syncState || lastSynced < 0) {
       return null;
@@ -749,9 +994,8 @@ export class TransactionKeysSync {
     if (!heldTop) {
       return null; // nothing recorded to compare against
     }
-    const serverTop = this.extractBlockHash(
-      await this.withRetry(() => this.syncProvider.getBlockHeader(top))
-    );
+    const serverTop =
+      known && known.height === top ? known.hash : await this.fetchBlockHash(top);
     if (serverTop === heldTop) {
       return null;
     }
@@ -1026,9 +1270,43 @@ export class TransactionKeysSync {
   }
 
   /**
+   * Fetch and verify every output of a batch that belongs to the wallet:
+   * its serialization (or, failing that, its raw transaction) and its
+   * amount. Nothing is written.
+   * @param blocks - The batch
+   * @returns The wallet's outputs of each transaction that has any
+   * @throws SyncVerificationError if the server's data does not match
+   */
+  private async fetchBatchOwnOutputs(
+    blocks: BlockTransactionKeys[]
+  ): Promise<Map<TransactionKeys, VerifiedOwnOutput[]>> {
+    const result = new Map<TransactionKeys, VerifiedOwnOutput[]>();
+    if (!this.keyManager) {
+      return result;
+    }
+    for (let blockIdx = 0; blockIdx < blocks.length; blockIdx++) {
+      const block = blocks[blockIdx];
+      if (blockIdx > 0 && blockIdx % YIELD_EVERY_N_BLOCKS === 0) {
+        await yieldToMainThread();
+      }
+      for (let txIdx = 0; txIdx < block.txKeys.length; txIdx++) {
+        const txKeys = block.txKeys[txIdx];
+        const outputs = await this.fetchOwnOutputs(
+          txHashOf(txKeys, block.height, txIdx),
+          txKeys.keys
+        );
+        if (outputs.length > 0) {
+          result.set(txKeys, outputs);
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
    * Store transaction keys for a block
    * @param block - Block transaction keys
-   * @param blockHash - Block hash
+   * @param ownOutputs - The batch's wallet outputs, from fetchBatchOwnOutputs
    * @param keepTxKeys - Whether to keep transaction keys in database after processing
    * @param blockTimestamp - Unix epoch timestamp from the block header
    * @param isPoS - Whether this block is a Proof-of-Stake block
@@ -1036,7 +1314,7 @@ export class TransactionKeysSync {
    */
   private async storeBlockTransactionKeys(
     block: BlockTransactionKeys,
-    blockHash: string,
+    ownOutputs: Map<TransactionKeys, VerifiedOwnOutput[]>,
     keepTxKeys: boolean = false,
     blockTimestamp: number = 0,
     isPoS: boolean = false
@@ -1044,16 +1322,17 @@ export class TransactionKeysSync {
     let count = 0;
 
     for (const txKeys of block.txKeys) {
-      let txHash = txKeys.txHash;
-      if (!txHash && txKeys.keys && typeof txKeys.keys === 'object') {
-        txHash = (txKeys.keys as any).txHash || (txKeys.keys as any).hash || '';
-      }
-      if (!txHash) {
-        txHash = `block_${block.height}_tx_${count}`;
-      }
+      const txHash = txHashOf(txKeys, block.height, count);
 
       if (this.keyManager) {
-        await this.processTransactionKeys(txHash, txKeys.keys, block.height, blockHash, blockTimestamp, isPoS);
+        await this.processTransactionKeys(
+          txHash,
+          txKeys.keys,
+          ownOutputs.get(txKeys) ?? [],
+          block.height,
+          blockTimestamp,
+          isPoS
+        );
       }
 
       if (keepTxKeys) {
@@ -1067,37 +1346,128 @@ export class TransactionKeysSync {
   }
 
   /**
-   * Process transaction keys to detect and store wallet outputs
+   * Fetch and verify the outputs of one transaction that belong to the
+   * wallet, and recover their amounts. Nothing is written.
    * @param txHash - Transaction hash
    * @param keys - Transaction keys data
-   * @param blockHeight - Block height
-   * @param _blockHash - Block hash (for reference, currently unused)
-   * @param blockTimestamp - Unix epoch timestamp of the block
-   * @param isPoS - Whether this block is a Proof-of-Stake block
+   * @returns The wallet's outputs, in key-list order
+   * @throws SyncVerificationError if the server's data does not match
    */
-  private async processTransactionKeys(
-    txHash: string,
-    keys: any,
-    blockHeight: number,
-    _blockHash: string,
-    blockTimestamp: number = 0,
-    isPoS: boolean = false
-  ): Promise<void> {
-    if (!this.keyManager) return;
+  private async fetchOwnOutputs(txHash: string, keys: any): Promise<VerifiedOwnOutput[]> {
+    if (!this.keyManager) return [];
 
     // Transaction keys structure depends on the provider: ElectrumX delivers
     // [txHash, { vout: [...] }] tuples, the P2P provider delivers
     // { outputs: [...] } objects. Accept both shapes.
     const outputs = keys?.[1]?.outputs || keys?.[1]?.vout || keys?.outputs || keys?.vout || [];
 
-    if (!Array.isArray(outputs)) return;
+    if (!Array.isArray(outputs)) return [];
+
+    const own: VerifiedOwnOutput[] = [];
+    for (let outputIndex = 0; outputIndex < outputs.length; outputIndex++) {
+      const outputKeys = outputs[outputIndex];
+
+      // Extract keys from output
+      const blindingKey = outputKeys?.blindingKey || outputKeys?.blinding_key;
+      const spendingKey = outputKeys?.spendingKey || outputKeys?.spending_key;
+      const viewTag = outputKeys?.viewTag ?? outputKeys?.view_tag;
+      const outputHash = outputKeys?.outputHash || outputKeys?.output_hash;
+
+      if (!blindingKey || !spendingKey || viewTag === undefined || !outputHash) {
+        continue;
+      }
+
+      // Convert keys to PublicKey format if needed (they might be hex strings or serialized)
+      const PublicKey = blsctModule.PublicKey;
+      let blindingKeyObj: any;
+      let isMine: boolean;
+      try {
+        blindingKeyObj = PublicKey.deserialize(blindingKey);
+        const spendingKeyObj = PublicKey.deserialize(spendingKey);
+        // Check if output belongs to wallet
+        isMine = this.keyManager.isMineByKeys(blindingKeyObj, spendingKeyObj, viewTag);
+      } catch {
+        // Anyone can broadcast an output whose BLSCT keys are not valid
+        // curve points (testnet block 48020 has one). Such an output is
+        // spendable by no wallet, so it cannot be ours — skip it instead of
+        // letting one malformed output abort the sync loop forever.
+        continue;
+      }
+      if (!isMine) {
+        continue;
+      }
+
+      // The keys isMine accepted; whatever the server serves for this
+      // output must carry exactly these.
+      const expectedKeys: ExpectedOutputKeys = {
+        outputHash: String(outputHash).toLowerCase(),
+        blindingKey: String(blindingKey).toLowerCase(),
+        spendingKey: String(spendingKey).toLowerCase(),
+        viewTag: Number(viewTag),
+        ephemeralKey: outputKeys?.ephemeralKey || outputKeys?.ephemeral_key || null,
+      };
+
+      let outputHex = '';
+      try {
+        outputHex = await this.withRetry(() => this.syncProvider.getTransactionOutput(outputHash));
+      } catch {
+        // Some providers may not expose standalone output serialization.
+        // Recovery falls back to parsing the full raw transaction below.
+      }
+      if (outputHex) {
+        this.verifyServedOutput(outputHex, expectedKeys, `output ${outputHash}`);
+      }
+
+      const recovered = await this.recoverConfirmedOutput(
+        txHash,
+        blindingKeyObj,
+        outputHex,
+        expectedKeys
+      );
+
+      // The public counterpart of the sender's blinding scalar is the
+      // EPHEMERAL key (k*G), not the field called blindingKey, which is
+      // k*sk_destination and bound to the recipient. The P2P backend reports
+      // it with the other keys; the Electrum key server does not, so fall
+      // back to reading it out of the serialized output.
+      const ephemeralKey: string | null =
+        outputKeys?.ephemeralKey ||
+        outputKeys?.ephemeral_key ||
+        (outputHex ? this.extractRangeProofFromOutput(outputHex).ephemeralKeyHex : null) ||
+        null;
+
+      own.push({ outputIndex, outputHash, blindingKey, spendingKey, outputHex, ephemeralKey, recovered });
+    }
+    return own;
+  }
+
+  /**
+   * Store a transaction's wallet outputs. Only touches the local database.
+   * @param txHash - Transaction hash
+   * @param keys - Transaction keys data
+   * @param ownOutputs - The transaction's wallet outputs, from fetchOwnOutputs
+   * @param blockHeight - Block height
+   * @param blockTimestamp - Unix epoch timestamp of the block
+   * @param isPoS - Whether this block is a Proof-of-Stake block
+   */
+  private async processTransactionKeys(
+    txHash: string,
+    keys: any,
+    ownOutputs: VerifiedOwnOutput[],
+    blockHeight: number,
+    blockTimestamp: number = 0,
+    isPoS: boolean = false
+  ): Promise<void> {
+    if (!this.keyManager || ownOutputs.length === 0) return;
 
     // Determine txType by checking if any inputs reference wallet-owned outputs.
     // - If yes and block is PoS: the wallet's stake UTXO was spent as a staking input → 'stake'
     // - If yes and block is not PoS: this is a change output from an outgoing transaction → 'sent'
     // - Otherwise: coins received from an external sender → 'received'
     const txData = keys[1] || keys;
-    const inputs: any[] = txData?.inputs || txData?.vin || [];
+    const inputs: any[] = Array.isArray(txData?.inputs || txData?.vin)
+      ? txData?.inputs || txData?.vin
+      : [];
     let txType: TxType = 'received';
     // Inputs this wallet recognises as spending its own outputs. Collected
     // here rather than short-circuiting because the blinding-key backfill
@@ -1105,17 +1475,15 @@ export class TransactionKeysSync {
     // An input this wallet already spent in the mempool (its own broadcast,
     // now confirming) is still its own.
     const ownInputOutids: string[] = [];
-    if (Array.isArray(inputs) && inputs.length > 0) {
-      for (const input of inputs) {
-        const outputHash = input?.prevoutHash || input?.outputHash || input?.output_hash || input?.prevout?.hash;
-        if (
-          outputHash &&
-          ((await this.walletDB.isOutputUnspent(outputHash)) ||
-            (await this.walletDB.isOutputSpentInMempool(outputHash)))
-        ) {
-          txType = isPoS ? 'stake' : 'sent';
-          ownInputOutids.push(outputHash);
-        }
+    for (const input of inputs) {
+      const outputHash = input?.prevoutHash || input?.outputHash || input?.output_hash || input?.prevout?.hash;
+      if (
+        outputHash &&
+        ((await this.walletDB.isOutputUnspent(outputHash)) ||
+          (await this.walletDB.isOutputSpentInMempool(outputHash)))
+      ) {
+        txType = isPoS ? 'stake' : 'sent';
+        ownInputOutids.push(outputHash);
       }
     }
 
@@ -1136,90 +1504,31 @@ export class TransactionKeysSync {
       ? []
       : (anchor === null ? allInputOutids : [anchor, ...allInputOutids]);
 
-    for (let outputIndex = 0; outputIndex < outputs.length; outputIndex++) {
-      const outputKeys = outputs[outputIndex];
+    for (const own of ownOutputs) {
+      // Store output as spendable with recovered amount
+      await this.storeWalletOutput(
+        own.outputHash,
+        txHash,
+        own.outputIndex,
+        blockHeight,
+        own.outputHex,
+        own.recovered.amount,
+        own.recovered.gamma,
+        own.recovered.memo,
+        own.recovered.tokenIdHex,
+        own.blindingKey,
+        own.spendingKey,
+        false, // not spent
+        null, // spent_tx_hash
+        null, // spent_block_height
+        txType,
+        blockTimestamp,
+        own.ephemeralKey,
+        isStakedCommitmentOutputHex(own.outputHex)
+      );
 
-      // Extract keys from output
-      const blindingKey = outputKeys?.blindingKey || outputKeys?.blinding_key;
-      const spendingKey = outputKeys?.spendingKey || outputKeys?.spending_key;
-      const viewTag = outputKeys?.viewTag ?? outputKeys?.view_tag;
-      const outputHash = outputKeys?.outputHash || outputKeys?.output_hash;
-
-      if (!blindingKey || !spendingKey || viewTag === undefined || !outputHash) {
-        continue;
-      }
-
-      // Convert keys to PublicKey format if needed (they might be hex strings or serialized)
-      const PublicKey = blsctModule.PublicKey;
-      let blindingKeyObj: any;
-      let spendingKeyObj: any;
-      let isMine: boolean;
-      try {
-        blindingKeyObj = PublicKey.deserialize(blindingKey);
-        spendingKeyObj = PublicKey.deserialize(spendingKey);
-        // Check if output belongs to wallet
-        isMine = this.keyManager.isMineByKeys(blindingKeyObj, spendingKeyObj, viewTag);
-      } catch {
-        // Anyone can broadcast an output whose BLSCT keys are not valid
-        // curve points (testnet block 48020 has one). Such an output is
-        // spendable by no wallet, so it cannot be ours — skip it instead of
-        // letting one malformed output abort the sync loop forever.
-        continue;
-      }
-      if (isMine) {
-        let outputHex = '';
-        try {
-          outputHex = await this.withRetry(() =>
-            this.syncProvider.getTransactionOutput(outputHash)
-          );
-        } catch {
-          // Some providers may not expose standalone output serialization.
-          // Recovery falls back to parsing the full raw transaction below.
-        }
-
-        const recoveredOutput = await this.recoverConfirmedOutput(
-          txHash,
-          outputIndex,
-          blindingKeyObj,
-          outputHex
-        );
-
-        // The public counterpart of the sender's blinding scalar is the
-        // EPHEMERAL key (k*G), not the field called blindingKey, which is
-        // k*sk_destination and bound to the recipient. The P2P backend reports
-        // it with the other keys; the Electrum key server does not, so fall
-        // back to reading it out of the serialized output.
-        const ephemeralKey: string | null =
-          outputKeys?.ephemeralKey
-          || outputKeys?.ephemeral_key
-          || (outputHex ? this.extractRangeProofFromOutput(outputHex).ephemeralKeyHex : null)
-          || null;
-
-        // Store output as spendable with recovered amount
-        await this.storeWalletOutput(
-          outputHash,
-          txHash,
-          outputIndex,
-          blockHeight,
-          outputHex,
-          recoveredOutput.amount,
-          recoveredOutput.gamma,
-          recoveredOutput.memo,
-          recoveredOutput.tokenIdHex,
-          blindingKey,
-          spendingKey,
-          false, // not spent
-          null, // spent_tx_hash
-          null, // spent_block_height
-          txType,
-          blockTimestamp,
-          ephemeralKey,
-          isStakedCommitmentOutputHex(outputHex)
-        );
-
-        if (candidateOutids.length > 0 && ephemeralKey) {
-          await this.backfillBlindingKey(outputHash, anchor, candidateOutids, ephemeralKey);
-        }
+      if (candidateOutids.length > 0 && own.ephemeralKey) {
+        await this.backfillBlindingKey(own.outputHash, anchor, candidateOutids, own.ephemeralKey);
       }
     }
   }
@@ -1280,11 +1589,108 @@ export class TransactionKeysSync {
     }
   }
 
+  /**
+   * Check a serialized output the server returned: it must hash to the
+   * output hash it was requested by, parse, and carry the keys the wallet's
+   * ownership check used.
+   * @param outputHex - Serialized CTxOut (hex)
+   * @param expected - The output hash and keys from the block's tx keys
+   * @param what - What the output is, for the error message
+   * @returns The parsed output
+   * @throws SyncVerificationError on any mismatch
+   */
+  private verifyServedOutput(
+    outputHex: string,
+    expected: ExpectedOutputKeys,
+    what: string
+  ): ParsedOutput {
+    if (outputHex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(outputHex)) {
+      throw new SyncVerificationError(`${what} is not hex`);
+    }
+    const actualHash = hash256Display(Buffer.from(outputHex, 'hex'));
+    if (actualHash !== expected.outputHash) {
+      throw new SyncVerificationError(`${what} hashes to ${actualHash}`);
+    }
+    let parsed: ParsedOutput;
+    try {
+      parsed = parseOutputHex(outputHex);
+    } catch (error) {
+      throw new SyncVerificationError(`${what} does not parse: ${(error as Error).message}`);
+    }
+    this.checkOutputKeys(parsed, expected, what);
+    return parsed;
+  }
+
+  /**
+   * Check that a parsed output carries the keys the wallet's ownership check
+   * used.
+   * @throws SyncVerificationError on any difference
+   */
+  private checkOutputKeys(parsed: ParsedOutput, expected: ExpectedOutputKeys, what: string): void {
+    const keys = parsed.keys;
+    if (!keys) {
+      throw new SyncVerificationError(`${what} carries no BLSCT keys`);
+    }
+    const mismatched: string[] = [];
+    if (keys.blindingKey !== expected.blindingKey) mismatched.push('blinding key');
+    if (keys.spendingKey !== expected.spendingKey) mismatched.push('spending key');
+    if (keys.viewTag !== expected.viewTag) mismatched.push('view tag');
+    if (expected.ephemeralKey && keys.ephemeralKey !== expected.ephemeralKey.toLowerCase()) {
+      mismatched.push('ephemeral key');
+    }
+    if (mismatched.length > 0) {
+      throw new SyncVerificationError(
+        `${what} does not carry the keys listed for it (${mismatched.join(', ')} differ)`
+      );
+    }
+  }
+
+  /**
+   * Fetch the raw transaction holding an output and check it: it must hash
+   * to `txHash` and contain the output, with the expected keys.
+   * @returns The raw transaction and the output's index in it, or null when
+   *   the provider returns no hex
+   * @throws SyncVerificationError on any mismatch
+   */
+  private async fetchVerifiedRawTransaction(
+    txHash: string,
+    expected: ExpectedOutputKeys
+  ): Promise<{ rawTx: string; outputIndex: number } | null> {
+    const rawTx = await this.withRetry(() => this.syncProvider.getRawTransaction(txHash));
+    if (typeof rawTx !== 'string') {
+      return null;
+    }
+    let parsed: ReturnType<typeof parseTransaction>;
+    try {
+      const bytes = Buffer.from(rawTx, 'hex');
+      parsed = parseTransaction(bytes);
+      if (parsed.end !== bytes.length || bytes.length * 2 !== rawTx.length) {
+        throw new Error('trailing data');
+      }
+    } catch (error) {
+      throw new SyncVerificationError(
+        `transaction ${txHash} does not parse: ${(error as Error).message}`
+      );
+    }
+    const wanted = txHash.toLowerCase();
+    if (parsed.txid !== wanted && parsed.wtxid !== wanted) {
+      throw new SyncVerificationError(`transaction ${txHash} hashes to ${parsed.txid}`);
+    }
+    const output = parsed.outputs.find((o) => o.outputHash === expected.outputHash);
+    if (!output) {
+      throw new SyncVerificationError(
+        `transaction ${txHash} does not contain output ${expected.outputHash}`
+      );
+    }
+    this.checkOutputKeys(output, expected, `output ${expected.outputHash} of transaction ${txHash}`);
+    return { rawTx, outputIndex: output.index };
+  }
+
   private async recoverConfirmedOutput(
     txHash: string,
-    outputIndex: number,
     blindingKeyObj: any,
-    outputHex: string
+    outputHex: string,
+    expected: ExpectedOutputKeys
   ): Promise<{ amount: bigint; gamma: string; memo: string | null; tokenIdHex: string | null }> {
     // Fast path: hand-parse the serialized output. This reliably recovers
     // plain (NAV) outputs, but the parser mis-handles token/predicate outputs
@@ -1298,9 +1704,16 @@ export class TransactionKeysSync {
       return fastRecovery;
     }
 
-    const rawTx = await this.withRetry(() => this.syncProvider.getRawTransaction(txHash));
-    if (typeof rawTx === 'string') {
-      const rawRecovery = this.tryRecoverFromRawTransaction(rawTx, outputIndex, blindingKeyObj);
+    // The output is located by its hash rather than by position: the key
+    // lists of both providers skip outputs, so a list index need not be the
+    // output's index in the transaction.
+    const verified = await this.fetchVerifiedRawTransaction(txHash, expected);
+    if (verified) {
+      const rawRecovery = this.tryRecoverFromRawTransaction(
+        verified.rawTx,
+        verified.outputIndex,
+        blindingKeyObj
+      );
       if (rawRecovery !== null && rawRecovery.amount > 0n) {
         return rawRecovery;
       }
@@ -1499,12 +1912,30 @@ export class TransactionKeysSync {
    */
   private extractBlockHash(headerHex: string): string {
     // Block hash is double SHA256 of header, reversed for display
-    const headerBytes = Buffer.from(headerHex, 'hex');
-    const hash = sha256(sha256(headerBytes));
-    return Buffer.from(hash).reverse().toString('hex');
+    return hash256Display(Buffer.from(headerHex, 'hex'));
   }
 
   private static readonly HEADER_CHUNK_SIZE = 2016;
+
+  /**
+   * Fetch the headers of heights `firstHeight`..`lastHeight` as a map of
+   * height -> header hex, in concurrent chunks of HEADER_CHUNK_SIZE.
+   */
+  private async fetchHeaderRange(
+    firstHeight: number,
+    lastHeight: number
+  ): Promise<Map<number, string>> {
+    const CS = TransactionKeysSync.HEADER_CHUNK_SIZE;
+    const chunks: Promise<Map<number, string>>[] = [];
+    for (let start = firstHeight; start <= lastHeight; start += CS) {
+      chunks.push(this.fetchHeaderChunk(start, Math.min(CS, lastHeight - start + 1)));
+    }
+    const map = new Map<number, string>();
+    for (const chunk of await Promise.all(chunks)) {
+      for (const [height, hex] of chunk) map.set(height, hex);
+    }
+    return map;
+  }
 
   /**
    * Fetch a chunk of block headers and return them as a map of height -> header hex.
