@@ -476,6 +476,21 @@ describe('ElectrumClient socket lifecycle', () => {
     expect(client.isConnected()).toBe(false);
   });
 
+  it('connects again when connect() directly follows a cancelled attempt', async () => {
+    setWebSocketClass(MockWebSocket);
+    const client = new ElectrumClient({ host: 'localhost', port: 50001 });
+
+    const cancelled = client.connect();
+    const cancelledCheck = expect(cancelled).rejects.toThrow('Disconnected');
+    client.disconnect();
+    await expect(client.connect()).resolves.toBeUndefined();
+    await cancelledCheck;
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(client.isConnected()).toBe(true);
+    client.disconnect();
+  });
+
   it('fails connect() when the socket does not open within the timeout', async () => {
     setWebSocketClass(SilentWebSocket);
     const client = new ElectrumClient({ host: 'localhost', port: 50001, timeout: 30 });

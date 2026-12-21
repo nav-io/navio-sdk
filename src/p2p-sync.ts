@@ -359,6 +359,9 @@ export class P2PSyncProvider extends BaseSyncProvider {
     // hold only headers we already have. The next request then asks for the
     // headers after the last one of that reply, which is on the node's chain.
     let resumeAfter: string | null = null;
+    // Every header resumed after since the last new one: a peer alternating
+    // replies of known headers must not keep this going.
+    const resumed = new Set<string>();
     for (let round = 0; ; round++) {
       const locator = this.buildLocator();
       if (resumeAfter) {
@@ -378,14 +381,15 @@ export class P2PSyncProvider extends BaseSyncProvider {
       }
       if (accepted.length > 0) {
         resumeAfter = null;
+        resumed.clear();
       } else {
         const last = this.extractBlockHash(rawHeaders[rawHeaders.length - 1].toString('hex'));
         // Stop unless the reply was a run of known headers that moved us on
-        // (a reply that does not connect, or the same reply again, would
-        // loop).
-        if (!this.headersByHash.has(last) || last === resumeAfter) {
+        // (a reply that does not connect, or one already seen, would loop).
+        if (!this.headersByHash.has(last) || resumed.has(last)) {
           break;
         }
+        resumed.add(last);
         resumeAfter = last;
       }
       if (round > 100000) {
@@ -851,8 +855,10 @@ export class P2PSyncProvider extends BaseSyncProvider {
    * confirms mempool acceptance by asking the node for the transaction's
    * first output by output hash. The node only serves a mempool transaction
    * after its next inventory pass to this peer, so `notfound` is retried and
-   * counts as a rejection only once 30 s have
-   * passed. A rejected transaction therefore takes that long to report.
+   * counts as a rejection only after {@link BROADCAST_CONFIRM_TIMEOUT_MS}. A
+   * rejected transaction therefore takes that long to report. The time to the
+   * next pass is random, so in rare cases (about 1 in 400) an accepted
+   * transaction is reported as rejected too; the error message says so.
    */
   async broadcastTransaction(rawTx: string): Promise<string> {
     const txData = Buffer.from(rawTx, 'hex');
@@ -896,8 +902,10 @@ export class P2PSyncProvider extends BaseSyncProvider {
         }
         if (msg.startsWith('Output not found')) {
           throw new Error(
-            `Transaction ${tx.txid} was not accepted by the node's mempool ` +
-              '(the P2P protocol does not report the rejection reason; check the node debug log)'
+            `Transaction ${tx.txid} was not accepted by the node's mempool, as far as ` +
+              `it told us within ${BROADCAST_CONFIRM_TIMEOUT_MS / 1000} s (the P2P protocol does ` +
+              'not report rejections or their reason; check the node debug log). It may still ' +
+              'confirm: sync before sending the payment again.'
           );
         }
         throw new Error(`Broadcast of ${tx.txid} could not be confirmed: ${msg}`);

@@ -115,6 +115,20 @@ describe.each(backends)('$name: restoring a mnemonic over a stored wallet', back
     expect(km.getMnemonicDerivation()).toBe('legacy');
   });
 
+  it('keeps sub-addresses past the default pools', async () => {
+    const store = await storedWallet({});
+    const stored = await store.loadWallet();
+    const defaults = stored.getSubAddressEntries().length;
+    const extra = { hashId: 'ab'.repeat(20), account: 0, address: 5000 };
+    await store.saveSubAddresses([extra]);
+
+    const km = await store.restoreWalletFromMnemonic(MNEMONIC, 0);
+    for (const wallet of [km, await store.loadWallet()]) {
+      expect(wallet.getSubAddressEntries()).toHaveLength(defaults + 1);
+      expect(wallet.getSubAddressEntries()).toContainEqual(extra);
+    }
+  });
+
   it('uses the stored passphrase for the stored phrase', async () => {
     const store = await storedWallet({ passphrase: PASSPHRASE });
 

@@ -1031,6 +1031,7 @@ export class WalletDB {
       await this.storedWalletIdentity(),
       km => this.serializePublicKey(km.getPublicSpendingKey())
     );
+    let storedSubAddresses: SubAddressEntry[] = [];
     if (matchesStored) {
       // The phrase restores the stored wallet. An encrypted one is kept as
       // stored (locked, seed encrypted): saving the plaintext KeyManager
@@ -1039,12 +1040,18 @@ export class WalletDB {
       if (storedWallet.isEncrypted()) {
         return storedWallet;
       }
+      storedSubAddresses = storedWallet.getSubAddressEntries();
     }
 
     // Initialize sub-address pools
     keyManager.newSubAddressPool(0);
     keyManager.newSubAddressPool(-1);
     keyManager.newSubAddressPool(-2);
+    // Keep the stored wallet's addresses past the default pools: an output on
+    // one could not be spent without its mapping.
+    for (const { hashId, account, address } of storedSubAddresses) {
+      keyManager.loadSubAddress(this.hexToBytes(hashId), { account, address });
+    }
 
     // Drop outputs/sync data left by a different wallet, then save the
     // wallet and its metadata, all in one transaction

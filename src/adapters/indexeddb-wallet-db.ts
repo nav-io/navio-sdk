@@ -579,6 +579,7 @@ export class IndexedDBWalletDB implements IWalletDB {
       await this.storedWalletIdentity(),
       k => this.serializePublicKey(k.getPublicSpendingKey())
     );
+    let storedSubAddresses: SubAddressEntry[] = [];
     if (matchesStored) {
       // The phrase restores the stored wallet. An encrypted one is kept as
       // stored (locked, seed encrypted): saving the plaintext KeyManager
@@ -587,10 +588,16 @@ export class IndexedDBWalletDB implements IWalletDB {
       if (storedWallet.isEncrypted()) {
         return storedWallet;
       }
+      storedSubAddresses = storedWallet.getSubAddressEntries();
     }
     km.newSubAddressPool(0);
     km.newSubAddressPool(-1);
     km.newSubAddressPool(-2);
+    // Keep the stored wallet's addresses past the default pools: an output on
+    // one could not be spent without its mapping.
+    for (const { hashId, account, address } of storedSubAddresses) {
+      km.loadSubAddress(this.hexToBytes(hashId), { account, address });
+    }
 
     await this.replaceWallet(km, {
       creationHeight: creationHeight ?? 0,

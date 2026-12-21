@@ -246,7 +246,7 @@ describe('ensureOutputBlindingKeysSealed', () => {
     await db.close();
   });
 
-  it('warns on a persistent failure, keeps retrying, and never throws', async () => {
+  it('warns on a persistent failure, retries at growing intervals, and never throws', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     let failing = true;
     const rows = new Map([[OUTPUT_A, SCALAR]]);
@@ -261,19 +261,21 @@ describe('ensureOutputBlindingKeysSealed', () => {
       }),
     };
 
-    for (let i = 0; i < 5; i++) {
+    // Attempts on calls 1, 2, 4 and 8.
+    for (let i = 0; i < 8; i++) {
       await ensureOutputBlindingKeysSealed(db, km);
     }
-    expect(db.getUnsealedOutputBlindingKeys).toHaveBeenCalledTimes(5);
-    // Attempts 1, 2 and 4: visible, but not once per call.
-    expect(warn).toHaveBeenCalledTimes(3);
+    expect(db.getUnsealedOutputBlindingKeys).toHaveBeenCalledTimes(4);
+    expect(warn).toHaveBeenCalledTimes(4);
     expect(String(warn.mock.calls[0][0])).toMatch(/plaintext/);
 
     failing = false;
-    await ensureOutputBlindingKeysSealed(db, km);
+    for (let i = 0; i < 8; i++) {
+      await ensureOutputBlindingKeysSealed(db, km);
+    }
     expect(isSealedBlindingKey(rows.get(OUTPUT_A)!)).toBe(true);
     await ensureOutputBlindingKeysSealed(db, km);
-    expect(db.getUnsealedOutputBlindingKeys).toHaveBeenCalledTimes(6);
+    expect(db.getUnsealedOutputBlindingKeys).toHaveBeenCalledTimes(5);
   });
 });
 

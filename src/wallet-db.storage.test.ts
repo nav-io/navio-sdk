@@ -408,7 +408,7 @@ describe('WalletDB import from bytes', () => {
     await migrated.storeWalletOutput(output('72'.repeat(32), { amount: 4n }));
     await migrated.close();
 
-    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') expect((await stat(path)).mode & 0o777).toBe(0o600);
     const reopened = new WalletDB({ type: 'better-sqlite3' });
     await reopened.open(path);
     try {
@@ -425,7 +425,7 @@ describe('WalletDB import from bytes', () => {
     try {
       await walletDB.storeWalletOutput(output('77'.repeat(32)));
       for (const file of [path, `${path}-wal`]) {
-        expect((await stat(file)).mode & 0o777).toBe(0o600);
+        if (process.platform !== 'win32') expect((await stat(file)).mode & 0o777).toBe(0o600);
       }
     } finally {
       await walletDB.close();

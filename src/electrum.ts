@@ -323,9 +323,12 @@ export class ElectrumClient {
     }
     // Concurrent callers share one attempt instead of each opening a socket.
     if (!this.connectInFlight) {
-      this.connectInFlight = this.openConnection().finally(() => {
-        this.connectInFlight = null;
+      const attempt = this.openConnection().finally(() => {
+        if (this.connectInFlight === attempt) {
+          this.connectInFlight = null;
+        }
       });
+      this.connectInFlight = attempt;
     }
     return this.connectInFlight;
   }
@@ -583,6 +586,9 @@ export class ElectrumClient {
   disconnect(): void {
     this.subscriptionCallbacks.clear();
     this.abortConnect?.(new Error('Disconnected'));
+    // A connect() made right after this starts afresh instead of joining the
+    // cancelled attempt.
+    this.connectInFlight = null;
     const ws = this.ws;
     if (ws) {
       // Fail its requests now: the socket's own close event is ignored once

@@ -167,6 +167,19 @@ describe('P2PSyncProvider header reorgs', () => {
     expectHeaderChain(provider, chainB);
   });
 
+  it('stops when a peer alternates full replies of known headers', async () => {
+    const provider = providerOn(new SimulatedNode());
+    const long = chain(chainA, 50, 2_100, 0xc);
+    (provider as any).processHeaders(long.slice(1));
+    let calls = 0;
+    (provider as any).client.getHeaders = async () => {
+      if (++calls > 10) throw new Error('looping');
+      return calls % 2 ? long.slice(1, 2_001) : long.slice(2, 2_002);
+    };
+    await expect(syncHeaders(provider)).resolves.toBeUndefined();
+    expect(calls).toBe(3);
+  });
+
   it('chains a reorg inside one batch of headers', () => {
     const provider = providerOn(new SimulatedNode());
     const chainB = chain(chainA, 30, 55, 0xb);

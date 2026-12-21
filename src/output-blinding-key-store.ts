@@ -110,8 +110,14 @@ export async function sealPlaintextOutputBlindingKeys(
   return sealed;
 }
 
-/** Per database: whether its rows are sealed, and how many attempts failed. */
-const sealState = new WeakMap<object, { sealed: boolean; failures: number }>();
+/** Most calls {@link ensureOutputBlindingKeysSealed} skips between two attempts. */
+const MAX_SEAL_RETRY_SKIP = 1023;
+
+/**
+ * Per database: whether its rows are sealed, how many attempts failed, and how
+ * many calls to skip before the next attempt.
+ */
+const sealState = new WeakMap<object, { sealed: boolean; failures: number; skip: number }>();
 
 /**
  * Record that every plaintext row of `walletDB` has been sealed, so
@@ -120,7 +126,7 @@ const sealState = new WeakMap<object, { sealed: boolean; failures: number }>();
  * @param walletDB - The wallet database
  */
 export function markOutputBlindingKeysSealed(walletDB: object): void {
-  sealState.set(walletDB, { sealed: true, failures: 0 });
+  sealState.set(walletDB, { sealed: true, failures: 0, skip: 0 });
 }
 
 /**
@@ -131,9 +137,9 @@ export function markOutputBlindingKeysSealed(walletDB: object): void {
  * a pass succeeds no plaintext row can reappear: every write after it goes
  * through {@link sealOutputBlindingKey}, and an encrypted, locked wallet cannot
  * write one at all. A failed pass leaves the plaintext readable, is retried on
- * the next call, and is reported with `console.warn` on the first failure and
- * then at every power of two, so a database that keeps failing is visible
- * without flooding the log.
+ * a later call (the next one after the first failure, then after twice as many
+ * calls each time), and is reported with `console.warn`, so a database that
+ * keeps failing is visible without repeating the work or flooding the log.
  *
  * @param walletDB - The wallet database
  * @param keyManager - The wallet's key manager
@@ -142,8 +148,12 @@ export async function ensureOutputBlindingKeysSealed(
   walletDB: Pick<IWalletDB, 'getUnsealedOutputBlindingKeys' | 'replaceOutputBlindingKey'>,
   keyManager: Pick<KeyManager, 'isEncrypted' | 'isUnlocked' | 'encryptSecret'>
 ): Promise<void> {
-  const state = sealState.get(walletDB) ?? { sealed: false, failures: 0 };
+  const state = sealState.get(walletDB) ?? { sealed: false, failures: 0, skip: 0 };
   if (state.sealed || !keyManager.isEncrypted() || !keyManager.isUnlocked()) {
+    return;
+  }
+  if (state.skip > 0) {
+    state.skip--;
     return;
   }
   try {
@@ -151,14 +161,13 @@ export async function ensureOutputBlindingKeysSealed(
     markOutputBlindingKeysSealed(walletDB);
   } catch (error) {
     state.failures++;
+    state.skip = Math.min(2 ** (state.failures - 1) - 1, MAX_SEAL_RETRY_SKIP);
     sealState.set(walletDB, state);
-    if ((state.failures & (state.failures - 1)) === 0) {
-      console.warn(
-        `Could not encrypt the plaintext output blinding keys of an encrypted wallet ` +
-          `(attempt ${state.failures}); they stay on disk in plaintext until this succeeds. ` +
-          'Retrying on the next use.',
-        error
-      );
-    }
+    console.warn(
+      `Could not encrypt the plaintext output blinding keys of an encrypted wallet ` +
+        `(attempt ${state.failures}); they stay on disk in plaintext until this succeeds. ` +
+        'Retrying on a later use.',
+      error
+    );
   }
 }

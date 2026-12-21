@@ -421,10 +421,10 @@ describe('own spends recorded as sent', () => {
     );
     sync.getSyncProvider().getRawTransaction = vi.fn(async () => rawTx);
 
-    const own = await (sync as any).fetchOwnOutputs('aggregated-tx', keys);
-    await (sync as any).processTransactionKeys('aggregated-tx', keys, own, 20, 'hash', 0, false);
+    const own = await (sync as any).fetchOwnOutputs(parsed.txid, keys);
+    await (sync as any).processTransactionKeys(parsed.txid, keys, own, 20, 'hash', 0, false);
 
-    const rows = (await walletDB.getAllOutputs()).filter(o => o.txHash === 'aggregated-tx');
+    const rows = (await walletDB.getAllOutputs()).filter(o => o.txHash === parsed.txid);
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every(o => o.txType === 'sent')).toBe(true);
   });
